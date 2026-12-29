@@ -26,7 +26,11 @@ export type Project = {
   height: number;
   revision: number;
 };
+export type PlayerPolicy = "classic" | "feedback-v1";
+export const policyName = (policy?: PlayerPolicy) =>
+  policy === "feedback-v1" ? "反馈与记忆增强" : "经典策略";
 export type Plan = {
+  player_policy?: PlayerPolicy;
   id: string;
   title: string;
   project: string;
@@ -42,6 +46,45 @@ export type Plan = {
   players: Player[];
   goal: string;
 };
+type Timing = Record<
+  | "capture"
+  | "inference"
+  | "preflight"
+  | "execution"
+  | "settle"
+  | "readback"
+  | "simulated",
+  number | null
+>;
+type Segment = {
+  feedback?: {
+    opportunities: number;
+    assessed: number;
+    met: number;
+    unmet: number;
+    unknown: number;
+  };
+  first_intent: number | null;
+  seconds: number;
+  steps: number;
+  inputs: number;
+  forced: number;
+  timing_ms: Timing;
+  skipped_count: number;
+  skipped_ms: number;
+  stale_count: number;
+  stale_ms: number;
+  cutoff_ms: number;
+  interval_ms: number | null;
+};
+export type EvidenceRow = {
+  event: number;
+  text_sent: boolean;
+  before_sent: boolean;
+  after_sent: boolean;
+  files_present: boolean;
+  review_status: "legacy" | "paired" | "partial" | "omitted" | "missing";
+};
 export type EventRow = {
   id: string;
   seq: number;
@@ -54,7 +97,7 @@ export type EventRow = {
   diary: string;
   issue: string;
   last_result?: string;
-  progress?: string;
+  gain?: string;
   emotion: string;
   memory: string;
   kind: string;
@@ -65,6 +108,31 @@ export type EventRow = {
   end_x: number;
   end_y: number;
   changed: boolean;
+  scene?: string;
+  requested_kind?: string;
+  forced_continue?: boolean;
+  forced_reason?: string;
+  input_sent?: boolean;
+  exit_intent?: boolean;
+  timing_ms?: Timing;
+  assessment?:
+    | "assessed"
+    | "unassessed_terminal"
+    | "discontinuous"
+    | "pending"
+    | "legacy";
+  feedback?: {
+    event: number;
+    event_id: string;
+    result: "met" | "unmet" | "unknown";
+    progress: "closer" | "setback" | "same" | "unknown";
+    evidence: string;
+  };
+  memory_status?: "supported" | "hypothesis" | "questioned" | "goal";
+  memory_version?: number;
+  memory_revises?: number;
+  memory_used?: number;
+  recalled?: number[];
 };
 export type Finding = {
   title: string;
@@ -91,6 +159,8 @@ export type Report = {
   goal_met: boolean;
   unrated: string[];
   missing: number[];
+  reviewed?: number[];
+  evidence?: EvidenceRow[];
 };
 export type Patience = {
   max: number;
@@ -104,6 +174,8 @@ export type Patience = {
   others: { name: string; leave: number | null }[];
 };
 export type Task = {
+  player_policy?: PlayerPolicy;
+  segment?: Segment;
   id: string;
   plan: string;
   build: Project;
@@ -156,9 +228,11 @@ export type Compare = {
     entries: (Score & { player: string; task: string })[];
   }[];
   intentions: number;
+  observed?: number;
   findings: (Finding & { player: string; task: string })[];
 };
 export type State = {
+  supports_player_policy?: boolean;
   supports_unlimited_time?: boolean;
   max_parallel?: number;
   parallel_ceiling?: number;
@@ -173,6 +247,8 @@ export type State = {
       kind: "decision" | "report" | "persona" | "grouping";
       revision: number;
       frames: number;
+      model?: string;
+      player_policy?: PlayerPolicy;
       result: string;
     }[]
   >;
@@ -219,6 +295,10 @@ export const date = (v: number) =>
   time(v).slice(0, 5);
 export const duration = (v: number) =>
   Math.floor(v / 60) + ":" + String(Math.floor(v % 60)).padStart(2, "0");
+export const segmentTime = (t: Task) =>
+  t.segment?.seconds ?? t.seconds - (t.prior_seconds || 0);
+export const segmentSteps = (t: Task) =>
+  t.segment?.steps ?? t.events.length - (t.prior_steps || 0);
 export const timeProgress = (t: Task) =>
   duration(t.seconds) +
   (t.minutes === null ? " · 不限时" : " / " + t.minutes + " 分钟");

@@ -33,6 +33,7 @@ import {
   api,
   date,
   limitText,
+  policyName,
   providerName,
   stepProgress,
   timeProgress,
@@ -416,7 +417,7 @@ function App() {
                           {v.mode === "natural"
                             ? "自然游玩"
                             : "目标 · " + v.goal}
-                          　/　{v.depth}　/　
+                          　/　{v.depth}　/　{policyName(v.player_policy)}　/
                           {v.source && "原档续玩 · "}
                           {limitText(
                             v.unlimited_time ? null : (v.minutes ?? "profile"),
@@ -611,7 +612,10 @@ function App() {
                             grouping: "归纳同类问题 · 发现文本",
                           }[row.kind]
                         }
-                        　·　{row.frames} 帧　·　策略 v{row.revision}　·　
+                        　·　{row.frames} 帧　·　项目 v{row.revision}
+                        {row.player_policy &&
+                          " · " + policyName(row.player_policy)}
+                        {" · " + (row.model || "模型未返回") + " · "}
                         {row.result === "ok"
                           ? "已返回"
                           : row.result === "denied"

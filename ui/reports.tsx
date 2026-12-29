@@ -9,7 +9,18 @@ import {
   PlayCircle,
   Users,
 } from "lucide-react";
-import { Task, State, Plan, date, duration, label } from "./types";
+import {
+  Task,
+  State,
+  Plan,
+  date,
+  duration,
+  label,
+  segmentSteps,
+  segmentTime,
+  policyName,
+} from "./types";
+import { PlayerFeedback, SegmentDetails, evidenceText } from "./evidence";
 import { Avatar, Badge, Empty } from "./common";
 import { ReportOverview } from "./reportOverview";
 
@@ -56,12 +67,16 @@ export function Reports({
   pick: (t?: Task) => void;
 }) {
   const c = s.comparisons[plan.id];
+  const observed =
+    c.observed ??
+    tasks.filter((t) => t.report && t.state === "done" && segmentSteps(t) > 0)
+      .length;
   const r = active?.report;
   const [filter, by] = useState("");
   const [axis, sort] = useState("档案");
   const ordered = [...tasks].sort((a, b) =>
     axis === "时长"
-      ? b.seconds - a.seconds
+      ? segmentTime(b) - segmentTime(a)
       : axis === "消费"
         ? b.player.spend - a.player.spend
         : axis === "深度"
@@ -70,7 +85,7 @@ export function Reports({
   );
   const tag = (t: Task) =>
     axis === "时长"
-      ? duration(t.seconds)
+      ? duration(segmentTime(t))
       : axis === "消费"
         ? "模拟月预算 ¥" + t.player.spend
         : axis === "深度"
@@ -86,15 +101,20 @@ export function Reports({
           <div>
             <h2>{plan.title}</h2>
             <small>
-              {plan.mode === "natural" ? "自然游玩" : "指定目标"} ·{" "}
+              {plan.source
+                ? "原档续玩 · 本段"
+                : plan.mode === "natural"
+                  ? "自然游玩"
+                  : "指定目标"}{" "}
+              · {policyName(plan.player_policy)} ·{" "}
               {active
                 ? active.player.name +
                   " · " +
                   active.player.archetype +
                   " · " +
-                  duration(active.seconds) +
+                  duration(segmentTime(active)) +
                   " · " +
-                  active.events.length +
+                  segmentSteps(active) +
                   " 步"
                 : "AI 玩家有效报告 " + c.count + " / " + c.total}
             </small>
@@ -174,8 +194,7 @@ export function Reports({
               </button>
             </header>
             <p>
-              {active.player.archetype}　/　{duration(active.seconds)}　/　
-              {active.events.length} 步　/　{active.finish}　/　{active.model}
+              {active.player.archetype}　/　{active.finish}　/　{active.model}
             </p>
             <p>{r.summary}</p>
             <h4>实际体验深度</h4>
@@ -185,6 +204,7 @@ export function Reports({
                 (r.goal_met ? "· 目标达成" : "· 目标尚未证实达成")}
             </p>
           </article>
+          <SegmentDetails task={active} jump={jump} />
           <article className="card pad">
             <h2>分项评价</h2>
             {r.scores.map((score) => (
@@ -209,9 +229,9 @@ export function Reports({
           </article>
           <article className="card pad">
             <h2>
-              体验日记 <small>模拟自述</small>
+              本段体验日记 <small>模拟自述 · 点击复核</small>
             </h2>
-            {active.events.map((e) => (
+            {active.events.slice(active.prior_steps || 0).map((e) => (
               <button
                 className="diary"
                 key={e.id}
@@ -220,7 +240,13 @@ export function Reports({
                 <b>
                   #{e.seq}　{e.emotion}
                 </b>
-                <span>{e.diary}</span>
+                <span>
+                  {e.diary}
+                  <PlayerFeedback task={active} event={e} />
+                  <small>
+                    {evidenceText(r.evidence?.find((x) => x.event === e.seq))}
+                  </small>
+                </span>
                 <ChevronRight />
               </button>
             ))}
@@ -256,9 +282,18 @@ export function Reports({
               </select>
             </header>
             <p>
-              同一版本 · {plan.mode === "natural" ? "自然游玩" : "指定目标"} ·
-              有退出意愿 {c.intentions} / {c.count || "—"}。仅描述本次 AI
-              样本，不能外推至真实留存。
+              同一版本 ·{" "}
+              {plan.source
+                ? "原档续玩"
+                : plan.mode === "natural"
+                  ? "自然游玩"
+                  : "指定目标"}{" "}
+              · 本段有退出意愿 {c.intentions} / {observed || "—"}。
+              {c.count > observed &&
+                "另有 " +
+                  (c.count - observed) +
+                  " 份报告没有本段回执，已排除。"}
+              仅描述本次 AI 样本，不能外推至真实留存。
             </p>
             {ordered.map((t) => (
               <button className="personrow" key={t.id} onClick={() => pick(t)}>
@@ -271,9 +306,9 @@ export function Reports({
                   {t.report
                     ? t.finish +
                       " · " +
-                      duration(t.seconds) +
+                      duration(segmentTime(t)) +
                       " · " +
-                      t.events.length +
+                      segmentSteps(t) +
                       " 步"
                     : t.message || "未纳入有效分母"}
                 </p>

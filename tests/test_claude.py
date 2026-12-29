@@ -63,7 +63,28 @@ def test_request_has_no_tools_and_sends_the_frame_inline(tmp_path, monkeypatch):
     assert kinds == ["image", "text"]
     audit = db.recent_audit("pilot")[0]
     assert (audit["provider"], audit["frames"], audit["result"]) == ("claude", 1, "ok")
+    assert audit["player_policy"] == t["player_policy"] == "feedback-v1"
+    assert audit["model"] == t["call_model"] == "claude-test"
     assert db.spent() == 0.05
+
+
+def test_missing_model_does_not_reuse_previous_decision_evidence(tmp_path, monkeypatch):
+    db, t = published(tmp_path)
+    replies = [
+        (0, result(structured_output={})),
+        (0, result(structured_output={}, modelUsage={})),
+    ]
+    use_cli(monkeypatch, replies, [])
+    model = Subscription(db)
+
+    async def send():
+        await model.infer("x", {}, project=t["build"], kind="decision", task=t)
+
+    asyncio.run(send())
+    assert t["call_model"] == "claude-test"
+    asyncio.run(send())
+    assert t["call_model"] is None
+    assert db.recent_audit("pilot")[0]["model"] is None
 
 
 def test_spending_limit_stops_before_sending_and_restarts_when_saved(

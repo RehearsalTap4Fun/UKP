@@ -169,13 +169,14 @@ class Store:
                 frames=frames,
                 provider=provider,
                 task=task["id"] if task else None,
+                player_policy=task.get("player_policy", "classic") if task else None,
                 result="started" if permit else "denied",
             )
             self.put(key, row)
         if not permit:
             raise Conflict("任务或项目权限已变更，未向模型发送数据")
         try:
-            yield
+            yield row
             row["result"] = "ok"
         except BaseException as exc:
             row["result"] = getattr(exc, "cause", "interrupted")
@@ -286,6 +287,8 @@ class Store:
             prior_steps=len(old["events"]),
             prior_seconds=old["seconds"],
             wall=old.get("wall", old["seconds"]),
+            recall_stats=old.get("recall_stats", {}),
+            previous_end=old["events"][-1].get("time", old["updated"]),
             check_alias=old["alias"] in old_state.read_text(encoding="utf8"),
             **{
                 k: old[k]
@@ -328,6 +331,17 @@ class Store:
                 if item.source
                 else {}
             )
+            policy = item.player_policy or "feedback-v1"
+            if previous:
+                inherited = {
+                    t.get("player_policy", "classic") for t in previous.values()
+                }
+                if len(inherited) != 1 or (
+                    item.player_policy and policy not in inherited
+                ):
+                    raise Conflict("原档续玩必须保持原玩家策略")
+                policy = inherited.pop()
+            raw["player_policy"] = policy
             now = time.time()
             raw.update(created=now, build=project, owner="local", revision=1)
             self.put("plan", raw)
@@ -341,6 +355,7 @@ class Store:
                 task = dict(
                     id=uid(),
                     plan=item.id,
+                    player_policy=policy,
                     project=item.project,
                     build=project,
                     player=player,

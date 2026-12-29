@@ -188,6 +188,10 @@ class Plan(Record):
     question: Text = ""
     depth: Literal["初见", "完整循环", "策略探索", "长期体验"] = "初见"
     source: Identity | None = None
+    # Omission preserves existing idempotency keys. Resolve once at publication.
+    player_policy: Literal["classic", "feedback-v1"] | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
     steps: int | None = Field(None, ge=1, le=500)
     minutes: int | None = Field(None, ge=1, le=240)
     # Omit the default to preserve existing publish request signatures.
@@ -236,8 +240,20 @@ class Action(Record):
     exit_intent: bool
     issue: Literal["无", "游戏阻碍", "识别存疑", "执行异常", "暂无法判断"]
     last_result: Literal["无", "有效果", "没反应", "不确定"] = "无"
-    progress: Literal["无", "小进展", "大进展"] = "无"
+    gain: Literal["无", "小进展", "大进展"] = "无"
     diary: Text
+
+
+class FeedbackDecision(Action):
+    """One inference covers the previous observation and the next action."""
+
+    scene: Name
+    prior_result: Literal["met", "unmet", "unknown"]
+    prior_evidence: Text
+    progress: Literal["closer", "setback", "same", "unknown"]
+    memory_status: Literal["hypothesis", "supported", "questioned", "goal"]
+    memory_revises: int = Field(ge=0, strict=True)
+    memory_used: int = Field(ge=0, strict=True)
 
 
 DIMENSIONS = [

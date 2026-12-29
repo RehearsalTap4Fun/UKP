@@ -54,10 +54,10 @@ def step_changes(events, start=0):
         if now and not blocked:
             changes.append((-BLOCKED, "觉得被卡住"))
         blocked = now
-        gain = GAINS.get(e.get("progress"))
+        gain = GAINS.get(e.get("gain"))
         # One reward often takes several screens, like the heroes of a ten-pull.
-        if gain and not (before and before.get("progress") == e["progress"]):
-            changes.append((gain, e["progress"]))
+        if gain and not (before and before.get("gain") == e["gain"]):
+            changes.append((gain, e["gain"]))
         before = e
         yield e, changes
 

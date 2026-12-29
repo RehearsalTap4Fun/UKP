@@ -14,13 +14,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .analysis import comparison, markdown, validate_report
+from .analysis import assessment, comparison, markdown, segment_stats, validate_report
 from .gateway import Subscription, Unavailable
 from .grouping import Groupings
 from .patience import ledger
 from .schema import (
     DIMENSIONS,
     MAX_PLAYERS,
+    Action,
     ExecutionSettings,
     Identity,
     Persona,
@@ -30,6 +31,104 @@ from .schema import (
 )
 from .store import Conflict, Store, allowed, prevents_restart
 from .worker import Worker
+
+TASK_FIELDS = {
+    "id",
+    "plan",
+    "player_policy",
+    "project",
+    "build",
+    "player",
+    "state",
+    "phase",
+    "message",
+    "cause",
+    "slot",
+    "required",
+    "device",
+    "owner",
+    "attempt",
+    "created",
+    "updated",
+    "seconds",
+    "wall",
+    "preview",
+    "observed",
+    "finish",
+    "mode",
+    "goal",
+    "max_steps",
+    "minutes",
+    "model",
+    "first_intent",
+    "parent",
+    "prior_steps",
+    "prior_seconds",
+    "next",
+    "verified_at",
+    "reopened_at",
+}
+EVENT_FIELDS = set(Action.model_fields) | {
+    "seq",
+    "id",
+    "device",
+    "project",
+    "player",
+    "revision",
+    "time",
+    "before",
+    "after",
+    "changed",
+    "outcome",
+    "elapsed",
+    "played",
+    "attempt",
+    "requested_kind",
+    "forced_continue",
+    "forced_reason",
+    "input_sent",
+    "model",
+    "scene",
+    "memory_status",
+    "memory_version",
+    "memory_used",
+    "memory_revises",
+    "recalled",
+    "segment_start",
+}
+
+
+def _pick(row, fields):
+    return {k: row[k] for k in fields if k in row}
+
+
+def public_events(task):
+    for index, event in enumerate(task["events"]):
+        row = _pick(event, EVENT_FIELDS)
+        row["assessment"] = assessment(task, index)
+        if event.get("timing_ms"):
+            row["timing_ms"] = _pick(
+                event["timing_ms"],
+                (
+                    "capture",
+                    "inference",
+                    "preflight",
+                    "execution",
+                    "settle",
+                    "readback",
+                    "simulated",
+                ),
+            )
+        if (
+            event.get("feedback")
+            and index
+            and assessment(task, index - 1) == "assessed"
+        ):
+            row["feedback"] = _pick(
+                event["feedback"],
+                ("event", "event_id", "result", "progress", "evidence"),
+            )
+        yield row
 
 
 class Control(Record):
@@ -114,10 +213,31 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None):
         )
 
     def public(t):
-        row = {k: v for k, v in t.items() if k not in {"lease", "pending", "alias"}}
+        row = _pick(t, TASK_FIELDS)
+        row["player_policy"] = t.get("player_policy", "classic")
+        row["segment"] = segment_stats(t)
         row["patience"] = ledger(t)
-        if t["report"]:
-            row["report"] = validate_report(t, t["report"], db.root)
+        row["events"] = list(public_events(t))
+        row["memory"] = [
+            _pick(
+                m,
+                (
+                    "event",
+                    "text",
+                    "emotion",
+                    "scene",
+                    "status",
+                    "version",
+                    "belief_id",
+                    "supersedes",
+                    "source_id",
+                ),
+            )
+            for m in t["memory"]
+        ]
+        row["report"] = (
+            validate_report(t, t["report"], db.root) if t["report"] else None
+        )
         return row
 
     @api.get("/v1/health")
@@ -156,6 +276,7 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None):
         tasks = [public(t) for t in db.tasks()]
         return dict(
             supports_unlimited_time=True,
+            supports_player_policy=True,
             max_parallel=db.parallel_limit(),
             parallel_ceiling=MAX_PLAYERS,
             provider=db.settings()["provider"],

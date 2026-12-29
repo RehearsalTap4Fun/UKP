@@ -135,6 +135,91 @@ def test_target_honors_player_exit_only_without_limits(
         asyncio.run(case(url))
 
 
+def test_input_is_not_sent_once_thinking_uses_up_the_session(tmp_path):
+    class Delayed(Fake):
+        async def decide(self, task, image):
+            await asyncio.sleep(0.13)
+            return action()
+
+    async def case(url):
+        db, plan = start(tmp_path, url, minutes=1)
+        t = db.tasks(plan["id"])[0]
+        t["seconds"] = 59.9
+        with db.tx():
+            db.put("task", t)
+        await Worker(db, Delayed()).tick()
+        saved = db.get(t["id"])
+        assert saved["finish"] == "达到计划时长" and saved["state"] == "done"
+        assert saved["events"] == [] and saved["memory"] == []
+        assert saved["first_intent"] is None and saved["pending"] is None
+        assert saved["cutoff_ms"] >= 100 and saved["seconds"] == 62.9
+        assert saved["report"]["reviewed"] == []
+
+    with page_server() as url:
+        asyncio.run(case(url))
+
+
+def test_feedback_link_revision_and_timing_are_persisted_once_per_receipt(tmp_path):
+    from unknownplayer.gateway import Subscription
+
+    class Trial(Subscription):
+        calls = 0
+
+        async def infer(self, prompt, shape, images=(), *, project, kind, task):
+            if kind == "report":
+                return dict(summary="测试", scores=[], findings=[])
+            self.calls += 1
+            assert len(images) == 1
+            if "prior_result" not in shape["properties"]:
+                return action().model_dump()
+            return dict(
+                **action(
+                    memory=["按钮消失", "按钮保留", ""][self.calls - 1]
+                ).model_dump(),
+                scene="入口",
+                prior_result="unmet" if self.calls == 2 else "unknown",
+                prior_evidence="按钮仍然在" if self.calls == 2 else "",
+                progress="unknown",
+                memory_status="hypothesis" if self.calls == 1 else "supported",
+                memory_revises=1 if self.calls == 2 else 0,
+                memory_used=2 if self.calls == 3 else 0,
+            )
+
+    async def case(url):
+        db, plan = start(tmp_path, url, steps=3)
+        model = Trial(db)
+        await Worker(db, model).tick()
+        t = db.tasks(plan["id"])[0]
+        assert t["state"] == "done", t["message"]
+        first, second, third = t["events"]
+        assert model.calls == 3 and first.get("feedback") is None
+        assert second.get("feedback", {}).get("event_id") == first["id"]
+        assert second["feedback"]["result"] == "unmet"
+        assert second["recalled"] == [1] and third["recalled"] == [2]
+        assert third["memory_used"] == 2
+        assert t["recall_stats"] == {"2": {"count": 1, "last_used": 3}}
+        assert third["feedback"]["event"] == 2
+        assert third["feedback"]["result"] == "unknown"
+        assert third["outcome"] == "observed"
+        assert second["timing_ms"]["execution"] >= 800
+        assert 800 <= second["timing_ms"]["settle"] <= second["timing_ms"]["execution"]
+        assert second["timing_ms"]["inference"] >= 0
+        assert second["timing_ms"]["simulated"] is None
+        assert first["input_sent"]
+        assert t["memory"][0]["text"] == "按钮消失"
+        assert t["memory"][1]["supersedes"] == 1
+        assert t["memory"][1]["version"] == 2
+        assert t["memory"][1]["source_id"] == second["id"]
+        assert t["memory"][1]["belief_id"] == t["memory"][0]["belief_id"]
+        active = player_context(t)["memory"]
+        assert [r["text"] for r in active] == ["按钮保留"]
+        assert active[0]["use_count"] == 1
+        assert db.tasks(plan["id"])[1]["memory"] == []
+
+    with page_server() as url:
+        asyncio.run(case(url))
+
+
 def test_browser_end_to_end(tmp_path):
     async def case(url):
         db, plan = start(tmp_path, url)
@@ -516,6 +601,10 @@ def test_resume_keeps_history_and_stops_at_session_clock(tmp_path):
         assert len(current["events"]) == 2
         assert current["events"][0] == old["events"][0]
         assert current["events"][1]["kind"] == "wait"
+        assert current["events"][1]["requested_kind"] == "stop"
+        assert current["events"][1]["forced_reason"] == "resume_until_time"
+        assert current["interval_ms"] > 0
+        assert current["reopened_at"] >= old["events"][-1]["time"]
         assert db.get(old["id"]) == old
         async with Browser(db, current) as tab:
             assert await tab.page.locator("button").inner_text() == "Done 1"

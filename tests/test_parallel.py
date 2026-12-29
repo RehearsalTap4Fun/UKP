@@ -124,6 +124,12 @@ def test_model_calls_overlap_with_separate_outputs_and_shared_quota(
         result = await asyncio.gather(*(send(t, t["id"]) for t in tasks))
         assert result == [{"owner": t["id"]} for t in tasks]
         assert [t["model"] for t in tasks] == [t["id"] for t in tasks]
+        audits = {row["task"]: row for row in db.recent_audit("pilot")}
+        for t in tasks:
+            row = audits[t["id"]]
+            assert row["provider"] == "codex"
+            assert row["player_policy"] == t["player_policy"]
+            assert row["model"] == t["call_model"] == t["id"]
         with pytest.raises(Unavailable) as first:
             await send(tasks[0], "limit")
         assert first.value.cause == "quota"

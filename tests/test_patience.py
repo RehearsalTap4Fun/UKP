@@ -10,7 +10,7 @@ from unknownplayer.worker import Worker
 def step(seq, **kw):
     return {
         **dict(seq=seq, kind="click", changed=True, played=5, issue="无"),
-        **dict(last_result="有效果", progress="无"),
+        **dict(last_result="有效果", gain="无"),
         **kw,
     }
 
@@ -49,16 +49,16 @@ def test_pixels_settle_only_what_the_player_left_open():
 
 
 def test_gains_are_capped_and_patience_does_not_revive():
-    rows, leave = replay([step(1, played=0, progress="大进展")], 12)
+    rows, leave = replay([step(1, played=0, gain="大进展")], 12)
     assert rows[0]["left"] == 12 and leave is None
-    events = [step(1, played=30), step(2, played=0, progress="大进展")]
+    events = [step(1, played=30), step(2, played=0, gain="大进展")]
     rows, leave = replay(events, 2)
     assert leave == 1 and [row["left"] for row in rows] == [0, 0]
 
 
 def test_one_reward_over_several_screens_counts_once():
     gains = ["大进展", "大进展", "小进展", "无", "大进展"]
-    events = [step(i, played=0, progress=x) for i, x in enumerate(gains, 1)]
+    events = [step(i, played=0, gain=x) for i, x in enumerate(gains, 1)]
     assert points(replay(events, 12)[0]) == [[3], [], [1], [], [3]]
 
 
@@ -102,3 +102,44 @@ def test_model_thinking_is_not_play_time(tmp_path):
 
     with page_server() as url:
         asyncio.run(case(url))
+
+
+def test_slow_model_does_not_end_the_session_early(tmp_path):
+    class Slow(Fake):
+        async def decide(self, task, image):
+            await asyncio.sleep(6)
+            return await super().decide(task, image)
+
+    async def case(url):
+        db, plan = start(tmp_path, url, minutes=1)
+        t = db.tasks(plan["id"])[0]
+        t["seconds"] = 55
+        with db.tx():
+            db.put("task", t)
+        await Worker(db, Slow()).tick()
+        saved = db.get(t["id"])
+        # Six more seconds of waiting would have crossed the minute.
+        assert len(saved["events"]) == 1 and "cutoff_ms" not in saved
+
+    with page_server() as url:
+        asyncio.run(case(url))
+
+
+def test_workbench_shows_ledger_and_both_strategies_ask_for_it(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from unknownplayer.api import create_app
+    from unknownplayer.schema import FeedbackDecision
+
+    assert {"last_result", "gain", "progress"} <= set(FeedbackDecision.model_fields)
+
+    async def case(url):
+        db, plan = start(tmp_path, url)
+        await Worker(db, Fake()).tick()
+        db.db.close()
+
+    with page_server() as url:
+        asyncio.run(case(url))
+    with TestClient(create_app(tmp_path, run=False), "http://127.0.0.1") as web:
+        row = next(t for t in web.get("/v1/state").json()["tasks"] if t["events"])
+    assert row["patience"]["max"] and row["wall"] and row["events"][0]["played"]

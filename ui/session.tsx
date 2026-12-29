@@ -24,10 +24,12 @@ import {
   duration,
   terminal,
   limitText,
+  policyName,
   stepProgress,
   timeProgress,
 } from "./types";
 import { Avatar, Badge, Controls } from "./common";
+import { PlayerFeedback, MemoryNote, evidenceText } from "./evidence";
 
 function patienceText(p: Patience) {
   const when = (leave: number | null) =>
@@ -378,6 +380,35 @@ export function Session({
                           ? "画面有变化，结果请看前后帧"
                           : "未见明显画面变化"}
                         {e.issue !== "无" && " · " + e.issue}
+                        {e.forced_continue && (
+                          <>
+                            <br />
+                            <b>按约束继续</b>
+                            {e.requested_kind === "abandon"
+                              ? "原意弃游"
+                              : e.requested_kind === "complete"
+                                ? "原意完成"
+                                : "原意停止"}
+                            ，改为等待
+                          </>
+                        )}
+                        <PlayerFeedback task={t} event={e} />
+                        {e.recalled && e.recalled.length > 0 && (
+                          <small>
+                            本次可见记忆　
+                            {e.recalled.map((seq) => "#" + seq).join("、")}
+                          </small>
+                        )}
+                        {e.memory_used && (
+                          <small>沿用记忆 #{e.memory_used}</small>
+                        )}
+                        <small>
+                          {evidenceText(
+                            t.report?.evidence?.find(
+                              (row) => row.event === e.seq,
+                            ),
+                          )}
+                        </small>
                         <PatienceStep patience={t.patience} seq={e.seq} />
                       </div>
                     )}
@@ -398,7 +429,7 @@ export function Session({
                   <div>
                     <b>{e.emotion}</b>
                     <p>{e.diary}</p>
-                    {e.memory && <p className="purple">记住了 · {e.memory}</p>}
+                    <MemoryNote event={e} task={t} />
                   </div>
                 </button>
               ))}
@@ -411,6 +442,7 @@ export function Session({
               <dl>
                 {Object.entries({
                   游戏版本: t.build.name + " / " + t.build.version,
+                  玩家策略: policyName(t.player_policy),
                   研究问题: plan.question || "自由观察",
                   玩家可见目标: plan.mode === "target" ? plan.goal : "自然探索",
                   运行上限: limitText(t.minutes, t.max_steps),
@@ -425,7 +457,10 @@ export function Session({
                   执行端: "本机 PC · Web",
                   "任务 ID": t.id,
                   结束原因: t.finish || t.message || "—",
-                  首次退出意愿: t.first_intent
+                  本段首次退出意愿: t.segment?.first_intent
+                    ? "第 " + t.segment.first_intent + " 步"
+                    : "未记录",
+                  历史首次退出意愿: t.first_intent
                     ? "第 " + t.first_intent + " 步"
                     : "未记录",
                   耐心推算: patienceText(t.patience),

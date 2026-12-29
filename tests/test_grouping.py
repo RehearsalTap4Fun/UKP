@@ -57,6 +57,10 @@ def prepare(root, *, history=False, third=False):
                 "diary": "不发送这段自述",
             }
             task.update(events=[event], phase="analysis")
+            if history:
+                task.pop("player_policy")
+            elif third:
+                task["review"] = {"text": [1], "frames": ["before", "after"]}
             if history or third:
                 task.update(state="done", report=report(index))
             db.put("task", task)
