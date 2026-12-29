@@ -95,15 +95,39 @@ class Store:
     def projects(self):
         return self.all("project")
 
+    def settings(self):
+        saved = self.find("settings", "local") or {}
+        return {
+            "id": "local",
+            **ExecutionSettings(max_parallel=5).model_dump(),
+            "budget_since": 0,
+            **saved,
+        }
+
+    def set_settings(self, item):
+        with self.tx():
+            row = self.settings()
+            changes = item.model_dump(exclude_unset=True)
+            if "budget_usd" in changes:
+                # Saving a limit starts a new count.
+                row["budget_since"] = time.time()
+            row.update(changes)
+            self.put("settings", row)
+        return row
+
     def parallel_limit(self):
-        settings = self.find("settings", "local")
-        return settings["max_parallel"] if settings else 5
+        return self.settings()["max_parallel"]
 
     def set_parallel_limit(self, limit):
-        settings = ExecutionSettings(max_parallel=limit).model_dump()
+        return self.set_settings(ExecutionSettings(max_parallel=limit))
+
+    def spend(self, usd):
         with self.tx():
-            self.put("settings", {"id": "local", **settings})
-        return settings
+            self.put("spend", {"id": uid(), "time": time.time(), "usd": usd})
+
+    def spent(self):
+        since = self.settings()["budget_since"]
+        return round(sum(r["usd"] for r in self.all("spend") if r["time"] >= since), 4)
 
     def tasks(self, plan=None):
         return [t for t in self.all("task") if not plan or t["plan"] == plan]
@@ -123,7 +147,7 @@ class Store:
             return [json.loads(row[0]) for row in rows]
 
     @contextmanager
-    def outbound(self, project, kind, task, frames):
+    def outbound(self, project, kind, task, frames, provider="codex"):
         # This check runs after queueing and authentication, immediately before launch.
         key = "audit:" + project["id"]
         with self.tx():
@@ -143,6 +167,7 @@ class Store:
                 revision=project["revision"],
                 kind=kind,
                 frames=frames,
+                provider=provider,
                 task=task["id"] if task else None,
                 result="started" if permit else "denied",
             )
@@ -310,6 +335,7 @@ class Store:
             if len(item.players) > 1:
                 self.put("grouping", {"id": item.id, "state": "pending"})
             self.put("request", {"id": key, "signature": signature, "ref": item.id})
+            provider = self.settings()["provider"]
             for player in raw["players"]:
                 task = dict(
                     id=uid(),
@@ -342,7 +368,8 @@ class Store:
                     minutes=None
                     if item.unlimited_time
                     else min(item.minutes or player["session"], player["session"]),
-                    model="Codex · ChatGPT",
+                    provider=provider,
+                    model="Claude" if provider == "claude" else "Codex · ChatGPT",
                     alias="UP" + uid()[:6],
                     first_intent=None,
                     stale=0,
