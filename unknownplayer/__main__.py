@@ -2,47 +2,26 @@ import asyncio
 import json
 import os
 import secrets
-import socket
 import sys
 import webbrowser
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from pathlib import Path
 
 import uvicorn
 
 from .api import create_app
-from .hub import create_hub_app
 from .launcher import HOST, PROJECT, prepare, try_lock
 
 
-class Beside(uvicorn.Server):
-    """A second server in this process. The main one handles Ctrl+C for both."""
-
-    @contextmanager
-    def capture_signals(self):
-        yield
-
-
-def lan_socket(port):
-    sock = socket.socket()
-    if os.name != "nt":
-        # On Windows this option would let another program share the port.
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        sock.bind(("0.0.0.0", port))
-    except OSError:
-        sock.close()
-        raise SystemExit(f"设备接入端口 {port} 已被占用，可用 UP_LAN_PORT 更换")
-    return sock
-
-
-async def serve(root, port, launching, open_browser, lan=None):
+async def serve(root, port, launching, open_browser, lan_port):
     token = secrets.token_hex(24)
 
     def stop():
         server.should_exit = True
 
-    app = create_app(root, restart_token=token, on_restart=stop, lan=bool(lan))
+    app = create_app(
+        root, restart_token=token, on_restart=stop, lan_port=lan_port
+    )
     server = uvicorn.Server(uvicorn.Config(app, host=HOST, port=port, access_log=False))
     marker = root / "launcher.json"
 
@@ -60,22 +39,9 @@ async def serve(root, port, launching, open_browser, lan=None):
             webbrowser.open(f"http://{HOST}:{port}/")
 
     notify = asyncio.create_task(ready())
-    beside = devices = None
-    if lan:
-        beside = Beside(
-            uvicorn.Config(
-                create_hub_app(app.state.hub), access_log=False, lifespan="off"
-            )
-        )
-        devices = asyncio.create_task(beside.serve(sockets=[lan]))
-        print(f"设备接入已开启，端口 {lan.getsockname()[1]}。请只在信任的网络中使用。")
     try:
         await server.serve()
     finally:
-        if beside:
-            beside.should_exit = True
-            with suppress(Exception):
-                await asyncio.wait_for(devices, 10)
         notify.cancel()
         with suppress(asyncio.CancelledError):
             await notify
@@ -89,8 +55,9 @@ def main():
     ).resolve()
     root.mkdir(exist_ok=True, parents=True)
     port = int(os.getenv("UP_PORT", "18737"))
-    if not 1 <= port <= 65535:
-        raise SystemExit("UP_PORT 应为 1 到 65535 之间的端口号")
+    lan_port = int(os.getenv("UP_LAN_PORT", "18738"))
+    if not (1 <= port <= 65535 and 1 <= lan_port <= 65535 and port != lan_port):
+        raise SystemExit("UP_PORT 和 UP_LAN_PORT 应为 1 到 65535 之间的不同端口号")
     open_browser = "--open" in sys.argv
     with (root / "launch.lock").open("a+b") as launching:
         if not try_lock(launching):
@@ -105,10 +72,7 @@ def main():
                 reuse=open_browser,
             )
             if action == "start":
-                lan = None
-                if os.getenv("UP_LAN") == "1":
-                    lan = lan_socket(int(os.getenv("UP_LAN_PORT", "18738")))
-                asyncio.run(serve(root, port, launching, open_browser, lan))
+                asyncio.run(serve(root, port, launching, open_browser, lan_port))
                 return
             if action == "busy":
                 print("有任务正在运行或等待处理，已保留当前工作台。")

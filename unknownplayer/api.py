@@ -18,6 +18,7 @@ from .analysis import assessment, comparison, markdown, segment_stats, validate_
 from .gateway import Subscription, Unavailable
 from .grouping import Groupings
 from .hub import Hub
+from .lan import MARK, Lan
 from .patience import ledger
 from .schema import (
     DIMENSIONS,
@@ -138,18 +139,26 @@ class Control(Record):
     verb: Literal["pause", "resume", "cancel"]
 
 
+class LanChange(Record):
+    open: bool | None = None
+    password: str | None = Field(None, min_length=8, max_length=200)
+
+
 class Description(Record):
     project: Identity
     description: str = Field(min_length=2, max_length=400)
 
 
-def create_app(root, run=True, *, restart_token=None, on_restart=None, lan=False):
+def create_app(
+    root, run=True, *, restart_token=None, on_restart=None, lan_port=18738
+):
     db = Store(root)
     provider = Subscription(db)
     groupings = Groupings(db, provider)
     worker = Worker(db, provider, on_final=groupings.after_task)
 
     hub = Hub(db, on_final=groupings.after_task)
+    lan = Lan(db, hub, lan_port)
 
     async def probe():
         with suppress(Unavailable):
@@ -162,9 +171,11 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None, lan=False
             db.recover()
             groupings.recover()
             jobs = [asyncio.create_task(worker.run()), asyncio.create_task(probe())]
+            await lan.restore()
         try:
             yield
         finally:
+            await lan.close()
             for task in jobs:
                 task.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)
@@ -182,7 +193,8 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None, lan=False
         TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"]
     )
 
-    api.state.hub = hub
+    api.state.lan = lan
+    lan.app = api
 
     @api.middleware("http")
     async def local(request: Request, next_handler):
@@ -279,7 +291,7 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None, lan=False
         return result
 
     @api.get("/v1/state")
-    async def state():
+    async def state(request: Request):
         tasks = [public(t) for t in db.tasks()]
         return dict(
             supports_unlimited_time=True,
@@ -289,7 +301,9 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None, lan=False
             provider=db.settings()["provider"],
             budget_usd=db.settings()["budget_usd"],
             spent_usd=db.spent(),
-            lan=lan,
+            # Pages opened from another computer can't change how this one is reached.
+            local=MARK.decode() not in request.headers,
+            lan=lan.status(),
             devices=hub.devices(),
             projects=db.projects(),
             players=db.all("player"),
@@ -313,10 +327,20 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None, lan=False
                 await provider.check()
         return saved
 
+    @api.post("/v1/lan")
+    async def lan_switch(change: LanChange):
+        if change.password is not None:
+            lan.access.set_password(change.password)
+        if change.open is True:
+            await lan.open()
+        elif change.open is False:
+            await lan.close(remember=True)
+        return lan.status()
+
     @api.post("/v1/devices/code")
     async def device_code():
-        if not lan:
-            raise Conflict("未开启局域网设备接入，请设置 UP_LAN=1 后重新启动")
+        if not lan.status()["open"]:
+            raise Conflict("请先开启局域网接入")
         return hub.new_code()
 
     @api.post("/v1/devices/{key}/remove")

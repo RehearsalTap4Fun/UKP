@@ -41,6 +41,7 @@ export type Plan = {
   minutes: number | null;
   unlimited_time?: boolean;
   steps: number | null;
+  device?: string;
   source?: string | null;
   question: string;
   players: Player[];
@@ -188,6 +189,9 @@ export type Task = {
   player: Player;
   seconds: number;
   wall?: number;
+  target?: string;
+  runner?: string | null;
+  device?: string | null;
   patience: Patience;
   preview: string | null;
   created: number;
@@ -231,7 +235,28 @@ export type Compare = {
   observed?: number;
   findings: (Finding & { player: string; task: string })[];
 };
+export type Device = {
+  id: string;
+  name: string;
+  online: boolean;
+  last_seen?: number | null;
+  provider?: "codex" | "claude";
+  subscription?: string;
+  budget_usd?: number | null;
+  spent_usd?: number;
+  max_parallel?: number;
+  running?: number;
+};
+export type Lan = {
+  open: boolean;
+  error: string;
+  address: string | null;
+  password: boolean;
+};
 export type State = {
+  local?: boolean;
+  lan?: Lan;
+  devices?: Device[];
   supports_player_policy?: boolean;
   supports_unlimited_time?: boolean;
   max_parallel?: number;
@@ -260,6 +285,15 @@ export type State = {
   tasks: Task[];
   dimensions: string[];
   comparisons: Record<string, Compare>;
+};
+/** Played by a paired device, or reserved for one. */
+export const elsewhere = (t: Task) =>
+  Boolean(t.runner) || !["local", "any"].includes(t.target ?? "local");
+export const placeName = (t: Task, devices: Device[] = []) => {
+  const key = t.runner ?? t.target ?? "local";
+  if (key === "local") return "工作台所在电脑";
+  if (key === "any") return t.device ? "工作台所在电脑" : "任意空闲设备";
+  return devices.find((d) => d.id === key)?.name ?? "已移除的设备";
 };
 export const providerName = (s: State) =>
   s.provider === "claude" ? "Claude" : "Codex";
@@ -315,7 +349,19 @@ export const limitText = (
       : "最长 " + minutes + " 分钟") +
   " · " +
   (steps === null ? "不限步数" : "最多 " + steps + " 步");
-export const id = () => crypto.randomUUID().slice(0, 12);
+// crypto.randomUUID is missing on a plain HTTP page opened from another computer.
+export const id = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(6)), (v) =>
+    v.toString(16).padStart(2, "0"),
+  ).join("");
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
 export async function api<T>(route: string, body?: unknown): Promise<T> {
   const res = await fetch("/v1/" + route, {
     method: body ? "POST" : "GET",
@@ -324,7 +370,12 @@ export async function api<T>(route: string, body?: unknown): Promise<T> {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw Error(err.detail || "工作台服务暂时不可用");
+    throw new ApiError(
+      typeof err.detail === "string"
+        ? err.detail
+        : "请求未成功，请检查输入或稍后重试",
+      res.status,
+    );
   }
   return res.json();
 }

@@ -58,6 +58,7 @@ function PatienceStep({ patience, seq }: { patience: Patience; seq: number }) {
 
 export type SessionProps = {
   task: Task;
+  place: string;
   tasks: Task[];
   plan: Plan;
   focus: number;
@@ -67,6 +68,7 @@ export type SessionProps = {
 };
 export function Session({
   task: t,
+  place,
   tasks,
   plan,
   select,
@@ -454,7 +456,7 @@ export function Session({
                     : "全新存档",
                   游玩动机: p.motivation,
                   模型: t.model,
-                  执行端: "本机 PC · Web",
+                  执行设备: place,
                   "任务 ID": t.id,
                   结束原因: t.finish || t.message || "—",
                   本段首次退出意愿: t.segment?.first_intent

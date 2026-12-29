@@ -29,10 +29,14 @@ import {
   Task,
   Plan,
   Player,
+  ApiError,
   activity,
   api,
   date,
+  elsewhere,
+  id,
   limitText,
+  placeName,
   policyName,
   providerName,
   stepProgress,
@@ -48,6 +52,7 @@ import {
 } from "./forms";
 import { Session } from "./session";
 import { Reports } from "./reports";
+import { DeviceSettings, Login } from "./devices";
 import "./style.css";
 
 const nav = [
@@ -75,7 +80,8 @@ function App() {
     [copy, duplicate] = useState<Plan>();
   const [error, notify] = useState(""),
     [mobile, menu] = useState(false),
-    [lost, offline] = useState(false);
+    [lost, offline] = useState(false),
+    [locked, lock] = useState(false);
   const rev = useRef(0);
   const refreshing = useRef(false);
   async function refresh() {
@@ -86,9 +92,14 @@ function App() {
       if (rev.current === r) {
         store(data);
         offline(false);
+        lock(false);
       }
-    } catch {
-      if (r === rev.current) offline(true);
+    } catch (e) {
+      if (r === rev.current) {
+        const refused = e instanceof ApiError && e.status === 401;
+        lock(refused);
+        offline(!refused);
+      }
     } finally {
       if (r === rev.current) refreshing.current = false;
     }
@@ -124,11 +135,12 @@ function App() {
     const t = setTimeout(() => notify(""), 5500);
     return () => clearTimeout(t);
   }, [error]);
+  if (locked) return <Login done={refresh} />;
   if (!s)
     return (
       <div className="empty">
         <img src="/mark.svg" width={48} />
-        <h2>{lost ? "正在重新连接本机服务" : "载入工作台"}</h2>
+        <h2>{lost ? "正在重新连接工作台" : "载入工作台"}</h2>
       </div>
     );
   const linkProject = location.hash.includes("/")
@@ -151,7 +163,9 @@ function App() {
     tasks.find((x) => x.state === "running") ||
     tasks[0];
   const { running } = activity(all);
-  const machine = activity(s.tasks);
+  const machine = activity(s.tasks.filter((x) => !elsewhere(x)));
+  const devices = s.devices ?? [];
+  const here = s.local === false ? "工作台" : "本机";
   const finished = all.filter((v) => v.report).length;
   const navTo = (n: number) => {
     if (linkProject && project !== p.id) {
@@ -220,7 +234,11 @@ function App() {
   const control = (t: Task, v: string) => {
     if (
       v === "cancel" &&
-      !confirm("取消此任务？已记录的操作会保留，取消后不能恢复。")
+      !confirm(
+        t.runner && t.state === "cancelling"
+          ? "设备还没有确认取消。直接结束后，它之后传回的内容不再收录。"
+          : "取消此任务？已记录的操作会保留，取消后不能恢复。",
+      )
     )
       return;
     save("tasks/" + t.id + "/control", { verb: v });
@@ -268,7 +286,7 @@ function App() {
           <div className="machine">
             <div>
               <Monitor />
-              <b>本机执行端</b>
+              <b>{here}执行端</b>
               <i className={"dot " + (lost ? "blocked" : "running")} />
             </div>
             <p>
@@ -278,6 +296,12 @@ function App() {
                   ? `运行 ${machine.running} / ${s.max_parallel} 人 · 排队 ${machine.queued} 人`
                   : "串行运行 · Web 浏览器"}
             </p>
+            {devices.length > 0 && (
+              <p>
+                其他设备 {devices.filter((d) => d.online).length} /{" "}
+                {devices.length} 在线
+              </p>
+            )}
           </div>
           <button onClick={() => open("account")} className="identity">
             <span>
@@ -308,7 +332,8 @@ function App() {
           <div className="row">
             <button className="topStatus" onClick={() => open("account")}>
               <Signal />
-              {lost ? "本机连接中断" : "本机在线"}
+              {here}
+              {lost ? "连接中断" : "在线"}
             </button>
             <span className="divider" />
             <button
@@ -358,7 +383,7 @@ function App() {
           </div>
           {lost && (
             <aside className="notice warn">
-              本机服务暂时不可用。以下为上一次同步的记录。
+              工作台服务暂时不可用。以下为上一次同步的记录。
             </aside>
           )}
           {view === 0 && (
@@ -393,6 +418,7 @@ function App() {
                 <Session
                   key={t.id + ":" + focus}
                   task={t}
+                  place={placeName(t, devices)}
                   plan={selected}
                   tasks={tasks}
                   focus={focus}
@@ -449,7 +475,11 @@ function App() {
                           <Avatar p={item.player} />
                           <div>
                             <b>{item.player.name}</b>
-                            <small>{item.player.archetype}</small>
+                            <small>
+                              {item.player.archetype}
+                              {devices.length > 0 &&
+                                " · " + placeName(item, devices)}
+                            </small>
                           </div>
                           <p>
                             {stepProgress(item)} · {timeProgress(item)}　
@@ -513,7 +543,7 @@ function App() {
                       onClick={() =>
                         newPlayer({
                           ...a,
-                          id: crypto.randomUUID().slice(0, 12),
+                          id: id(),
                           version: 1,
                           name: a.name + " 副本",
                         })
@@ -546,6 +576,7 @@ function App() {
             <>
               <ProviderSettings s={s} refresh={refresh} />
               <ParallelSettings s={s} refresh={refresh} />
+              <DeviceSettings s={s} project={p} refresh={refresh} />
               <section className="card pad">
                 <header>
                   <h2>游戏项目</h2>
@@ -568,8 +599,7 @@ function App() {
                     支付隔离: p.safe
                       ? "已确认无真实扣款风险"
                       : "待确认，禁止启动",
-                    执行端: "本机 PC / Web",
-                    数据目录: "%LOCALAPPDATA% / UnknownPlayer",
+                    执行端: "Web 浏览器",
                   }).map(([k, v]) => (
                     <div key={k}>
                       <dt>{k}</dt>

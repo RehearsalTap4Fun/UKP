@@ -1,4 +1,5 @@
 import asyncio
+import http.client
 import json
 import socket
 import time
@@ -170,7 +171,9 @@ def test_pause_resume_and_cancel_reach_a_running_device(tmp_path):
             return action(x=0.2 + 0.1 * len(task["events"]))
 
     async def until(run, check):
-        for _ in range(80):
+        # Resuming opens a new browser and checks the save, which takes several seconds.
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
             await run.sync()
             if check():
                 return
@@ -329,20 +332,106 @@ def test_only_paired_devices_reach_their_own_tasks(tmp_path):
         assert db.get(t)["state"] == "cancelled"
 
 
-def test_workbench_lists_devices_and_needs_the_switch(tmp_path):
-    headers = {"x-workbench": "local"}
-    with TestClient(create_app(tmp_path / "a", run=False), "http://127.0.0.1") as c:
-        assert c.post("/v1/devices/code", headers=headers).status_code == 409
-        assert c.get("/v1/state").json()["devices"] == []
-    app = create_app(tmp_path / "b", run=False, lan=True)
-    with TestClient(app, "http://127.0.0.1") as c:
-        assert c.post("/v1/devices/code").status_code == 403
-        code = c.post("/v1/devices/code", headers=headers).json()["code"]
-        with TestClient(create_hub_app(app.state.hub)) as lan:
-            item = dict(protocol=PROTOCOL, code=code[:4] + "-" + code[4:].lower())
-            key = lan.post("/v1/device/pair", json={**item, "name": "PC"}).json()["id"]
-            assert lan.get("/v1/state").status_code == 404
-        rows = c.get("/v1/state").json()["devices"]
+HERE = {"x-workbench": "local"}
+
+
+@contextmanager
+def opened(root):
+    """A workbench whose network port really listens, on loopback for the test."""
+    app = create_app(root, run=False, lan_port=0)
+    lan = app.state.lan
+    lan.host = "127.0.0.1"
+    with TestClient(app, "http://127.0.0.1") as here:
+
+        def away(method, path, data=None, cookie="", **headers):
+            conn = http.client.HTTPConnection("127.0.0.1", lan.port, timeout=10)
+            if cookie:
+                headers["Cookie"] = cookie
+            headers = {"Host": "192.0.2.10:18738", "X-Workbench": "local", **headers}
+            conn.request(method, path, json.dumps(data) if data else None, headers)
+            answer = conn.getresponse()
+            text = answer.read()
+            conn.close()
+            return answer.status, text, answer.getheader("set-cookie") or ""
+
+        yield here, away, lan
+
+
+def test_other_computers_see_nothing_without_the_password(tmp_path):
+    with opened(tmp_path) as (here, away, lan):
+        assert here.post("/v1/devices/code", headers=HERE).status_code == 409
+        assert here.get("/v1/state").json()["lan"]["open"] is False
+        assert here.post("/v1/lan", json={"open": True}).status_code == 403
+        assert here.post("/v1/lan", json={"open": True}, headers=HERE).json()["open"]
+        for path in ("/v1/state", "/v1/health", "/v1/frames/x/live.png", "/v1/export/x"):
+            assert away("GET", path)[0] == 401
+        # Without a password nobody gets in, not even with an empty one.
+        assert away("POST", "/v1/login", {"password": ""})[0] == 409
+        change = {"password": "correct horse"}
+        assert here.post("/v1/lan", json={"password": "short"}, headers=HERE).is_error
+        assert here.post("/v1/lan", json=change, headers=HERE).json()["password"]
+        assert "correct" not in json.dumps(lan.access.row())
+        status, text, cookie = away("POST", "/v1/login", change)
+        assert status == 200 and "HttpOnly" in cookie and "SameSite=strict" in cookie
+        cookie = cookie.split(";")[0]
+        status, text, _ = away("GET", "/v1/state", cookie=cookie)
+        state = json.loads(text)
+        assert status == 200 and state["local"] is False
+        assert here.get("/v1/state").json()["local"] is True
+        assert not {"salt", "secret"} & set(state["lan"]) and state["lan"]["password"] is True
+        # Reaching this computer is decided on this computer.
+        for path in ("/v1/lan", "/v1/launcher/restart"):
+            assert away("POST", path, {"open": False}, cookie)[0] == 403
+        forged = {"Sec-Fetch-Site": "cross-site"}
+        assert away("GET", "/v1/state", cookie=cookie, **forged)[0] == 403
+        assert away("GET", "/v1/state", cookie=cookie[:-1] + "x")[0] == 401
+        assert away("GET", "/v1/state", cookie="up_access=9999999999.")[0] == 401
+        # A new password ends sessions opened with the old one.
+        change = {"password": "battery staple"}
+        here.post("/v1/lan", json=change, headers=HERE)
+        assert away("GET", "/v1/state", cookie=cookie)[0] == 401
+        here.post("/v1/lan", json={"open": False}, headers=HERE)
+        with pytest.raises(OSError):
+            away("GET", "/v1/state")
+
+
+def test_password_guesses_are_limited(tmp_path):
+    with opened(tmp_path) as (here, away, lan):
+        change = {"open": True, "password": "correct horse"}
+        here.post("/v1/lan", json=change, headers=HERE)
+        guesses = [away("POST", "/v1/login", {"password": "guess"})[0] for _ in "12345"]
+        assert guesses == [401] * 5
+        assert away("POST", "/v1/login", {"password": "correct horse"})[0] == 409
+        lan.access.failures.clear()
+        assert away("POST", "/v1/login", {"password": "correct horse"})[0] == 200
+
+
+def test_devices_pair_through_the_open_port_and_the_switch_is_remembered(tmp_path):
+    with opened(tmp_path) as (here, away, lan):
+        here.post("/v1/lan", json={"open": True}, headers=HERE)
+        code = here.post("/v1/devices/code", headers=HERE).json()["code"]
+        item = dict(
+            protocol=PROTOCOL, code=code[:4] + "-" + code[4:].lower(), name="PC"
+        )
+        status, text, _ = away("POST", "/v1/device/pair", item)
+        key = json.loads(text)["id"]
+        assert status == 200
+        rows = here.get("/v1/state").json()["devices"]
         assert [(d["id"], d["name"], d["online"]) for d in rows] == [(key, "PC", False)]
-        c.post(f"/v1/devices/{key}/remove", headers=headers)
-        assert c.get("/v1/state").json()["devices"] == []
+        here.post(f"/v1/devices/{key}/remove", headers=HERE)
+        assert here.get("/v1/state").json()["devices"] == []
+        assert lan.access.row()["open"]
+    app = create_app(tmp_path, lan_port=0)
+    app.state.lan.host = "127.0.0.1"
+    with TestClient(app, "http://127.0.0.1") as here:
+        assert here.get("/v1/state").json()["lan"]["open"]
+
+
+def test_busy_network_port_leaves_the_workbench_running(tmp_path):
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        app = create_app(tmp_path, run=False, lan_port=taken.getsockname()[1])
+        app.state.lan.host = "127.0.0.1"
+        with TestClient(app, "http://127.0.0.1") as here:
+            answer = here.post("/v1/lan", json={"open": True}, headers=HERE)
+            assert answer.status_code == 409 and "占用" in answer.json()["detail"]
+            assert here.get("/v1/state").json()["lan"]["open"] is False

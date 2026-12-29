@@ -7,6 +7,7 @@ import {
   id,
   api,
   Plan,
+  elsewhere,
   PlayerPolicy,
   duration,
   activity,
@@ -98,7 +99,7 @@ export function ParallelSettings({
   if (!current || !ceiling)
     return (
       <section className="card pad">
-        <h2>本机并行体验</h2>
+        <h2>{s.local === false ? "工作台所在电脑的" : "本机"}并行体验</h2>
         <p>当前后台仅支持串行体验。请在工作台空闲时双击 Start.cmd 升级。</p>
       </section>
     );
@@ -120,7 +121,7 @@ export function ParallelSettings({
   return (
     <section className="card pad parallel-settings">
       <header>
-        <h2>本机并行体验</h2>
+        <h2>{s.local === false ? "工作台所在电脑的" : "本机"}并行体验</h2>
         <small>
           {running} 人运行 · {queued} 人排队
         </small>
@@ -190,7 +191,7 @@ export function ProviderSettings({
   return (
     <section className="card pad parallel-settings">
       <header>
-        <h2>本机模型来源</h2>
+        <h2>{s.local === false ? "工作台所在电脑的" : "本机"}模型来源</h2>
         <small>
           {s.subscription} · {s.model}
         </small>
@@ -257,6 +258,13 @@ export function CreatePlan({
   const [depth, level] = useState(copy?.depth || "初见");
   const [busy, load] = useState(false);
   const [resume, setResume] = useState(false);
+  const devices = s.devices ?? [];
+  const [place, setPlace] = useState(
+    copy?.device === "any" || devices.some((d) => d.id === copy?.device)
+      ? copy!.device!
+      : "local",
+  );
+  const chosen = devices.find((d) => d.id === place);
   const [policy, setPolicy] = useState<PlayerPolicy>("feedback-v1");
   const playerPolicy = resume ? (copy?.player_policy ?? "classic") : policy;
   const [timeLimit, setTimeLimit] = useState({
@@ -273,6 +281,7 @@ export function CreatePlan({
           (t) =>
             t.plan === copy.id &&
             t.state === "done" &&
+            !elsewhere(t) &&
             t.seconds < t.player.session * 60 &&
             !s.tasks.some(
               (v) =>
@@ -295,6 +304,7 @@ export function CreatePlan({
         title: d.get("name"),
         source: resume ? copy?.id : null,
         player_policy: s.supports_player_policy ? playerPolicy : undefined,
+        device: resume || place === "local" ? undefined : place,
         unlimited_time: !resume && timeLimit.unlimited ? true : undefined,
         minutes: d.get("minutes") ? Number(d.get("minutes")) : null,
         steps: d.get("steps") ? Number(d.get("steps")) : null,
@@ -356,9 +366,11 @@ export function CreatePlan({
             选择 AI 玩家
             <small>
               已选 {choices.length} 人 ·{" "}
-              {s.max_parallel
-                ? "本机最多 " + s.max_parallel + " 人同时运行"
-                : "当前后台串行运行"}
+              {chosen?.max_parallel
+                ? chosen.name + "最多 " + chosen.max_parallel + " 人同时运行"
+                : s.max_parallel
+                  ? "工作台所在电脑最多 " + s.max_parallel + " 人同时运行"
+                  : "当前后台串行运行"}
             </small>
           </div>
           <div className="choose">
@@ -398,6 +410,30 @@ export function CreatePlan({
               </button>
             ))}
           </div>
+          {devices.length > 0 && !resume && (
+            <label>
+              在哪里运行
+              <select value={place} onChange={(e) => setPlace(e.target.value)}>
+                <option value="local">工作台所在电脑</option>
+                {devices.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                    {d.online ? "" : "（离线）"}
+                  </option>
+                ))}
+                <option value="any">任意空闲设备</option>
+              </select>
+              <small>
+                {place === "local"
+                  ? "使用工作台所在电脑的模型登录和浏览器。"
+                  : place === "any"
+                    ? "包括工作台所在电脑，谁先空闲谁执行，消耗它自己的模型额度。"
+                    : chosen?.online
+                      ? `使用这台设备的 ${chosen.provider === "claude" ? "Claude" : "Codex"}，消耗它自己的额度。`
+                      : "设备离线，任务会排队，连上后开始。"}
+              </small>
+            </label>
+          )}
           <div className="pair">
             <label>
               体验模式
@@ -789,7 +825,7 @@ export function EditProject({ p, save, close }: { p?: Project } & Base) {
           </label>
           <aside className="hint">
             <ShieldCheck />
-            请勿使用个人账号或在游戏中输入敏感信息。已存档画面保留在本机。修改项目会停止该项目未结束的任务。
+            请勿使用个人账号或在游戏中输入敏感信息。画面存档保留在工作台和执行设备上。修改项目会停止该项目未结束的任务。
           </aside>
         </div>
         <Footer close={close} submit="保存项目" />
