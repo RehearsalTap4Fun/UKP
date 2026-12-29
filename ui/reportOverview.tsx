@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { Avatar } from "./common";
 import { api, Compare, Finding, Report, Task } from "./types";
+import { PlayerFeedback, evidenceText } from "./evidence";
 
 const categories = ["全部", "需关注", "优化点", "亮点"] as const;
 type Category = (typeof categories)[number];
@@ -243,6 +244,12 @@ function RecordDetail({
         </header>
         {showTitle && <h4>{f.title}</h4>}
         {e?.diary && <p>“{e.diary}”</p>}
+        {e && <PlayerFeedback task={task} event={e} />}
+        <small>
+          {evidenceText(
+            task.report?.evidence?.find((row) => row.event === f.event),
+          )}
+        </small>
       </div>
       <dl>
         {Object.entries({

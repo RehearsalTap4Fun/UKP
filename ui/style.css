@@ -926,6 +926,70 @@ em {
   margin-right: 9px;
   color: #7862c4;
 }
+.feedback-note {
+  display: block;
+  line-height: 1.7;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  margin: 7px 0 4px;
+}
+.feedback-note b {
+  color: #6244bd;
+  margin-right: 9px;
+}
+.explain small,
+.diary small,
+.fields label select + small {
+  display: block;
+  margin-top: 5px;
+  font-weight: 400;
+  line-height: 1.6;
+}
+.segment-figures {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 16px 0;
+  padding: 16px;
+  border-radius: 10px;
+  background: #f7f7fd;
+}
+.segment-figures b {
+  display: block;
+  margin-top: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.review-links {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 12px 0 5px;
+}
+.review-links button {
+  padding: 4px 10px;
+  color: var(--purple);
+  background: #f2eeff;
+  border-radius: 7px;
+}
+.review-links button:hover {
+  background: #e7dfff;
+}
+.segment-info details {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.segment-info summary {
+  cursor: pointer;
+  color: #545c72;
+}
+@media (max-width: 760px) {
+  .segment-figures {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
 .insight {
   margin-top: 18px;
   padding: 17px 22px;

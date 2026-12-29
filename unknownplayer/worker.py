@@ -7,9 +7,10 @@ from contextlib import suppress
 
 from playwright.async_api import Error as BrowserError
 
-from .analysis import validate_report
+from .analysis import review_plan, validate_report
 from .gateway import Unavailable
-from .schema import can_end_early, uid
+from .player_state import apply_observation
+from .schema import Action, can_end_early, uid
 from .store import FINAL, Conflict
 from .web import Browser, change
 
@@ -136,18 +137,14 @@ class Worker:
             async with self.adapter(self.db, t) as tab:
                 await self.play(t, tab, folder)
         self.require(t)
-        files = [
-            folder / e["after"] for e in t["events"] if (folder / e["after"]).is_file()
-        ]
-        selected = files[:1] + files[max(1, len(files) - 4) :]
-        if t.get("prior_steps"):
-            new = [p for p in files if int(p.name.split("-")[0]) > t["prior_steps"]]
-            if new:
-                selected = [
-                    new[i]
-                    for i in sorted({round((len(new) - 1) * j / 7) for j in range(8)})
-                ]
-        report = await self.model.analyze(t, self.db.find("plan", t["plan"]), selected)
+        manifest = review_plan(t, folder)
+        selected = [folder / name for name in manifest["frames"]]
+        review_task = {**t, "review": manifest}
+        report = await self.model.analyze(
+            review_task, self.db.find("plan", t["plan"]), selected
+        )
+        t["model"] = review_task["model"]
+        t["review"] = manifest
         self.require(t)
         t.update(
             report=validate_report(t, report, self.db.root),
@@ -187,8 +184,11 @@ class Worker:
             "reason": reason,
             "count": t.get("skipped", {}).get("count", 0) + 1,
         }
+        elapsed = time.monotonic() - started
         t.update(
-            seconds=round(t["seconds"] + time.monotonic() - started, 2),
+            skipped_ms=t.get("skipped_ms", 0) + round(elapsed * 1000),
+            skipped_count=t.get("skipped_count", 0) + 1,
+            seconds=round(t["seconds"] + elapsed, 2),
             stale=0,
             message=f"已跳过（{reason}），正在选择其他玩法",
         )
@@ -211,6 +211,11 @@ class Worker:
                 raise Unavailable(
                     "device", "重新加载后的现场与存档差异较大，请复核进度"
                 )
+            if t.get("previous_end") and not t.get("reopened_at"):
+                t["reopened_at"] = time.time()
+                t["interval_ms"] = max(
+                    0, round((t["reopened_at"] - t["previous_end"]) * 1000)
+                )
         while not t["finish"]:
             self.require(t)
             seq = len(t["events"]) + 1
@@ -224,24 +229,35 @@ class Worker:
             self.db.save(t)
             self.live[t["id"]] = (first, time.time())
             stream = asyncio.create_task(self.live_view(tab, t["id"]))
+            deciding = time.monotonic()
             try:
                 a = await self.model.decide(t, before)
             finally:
                 stream.cancel()
                 with suppress(asyncio.CancelledError):
                     await stream
+            decided = time.monotonic()
             self.require(t)
+            requested = a.kind
+            forced_reason = None
             if t.get("prior_steps") and a.kind in ("abandon", "stop", "complete"):
                 a.kind = "wait"
                 a.exit_intent = True
                 a.label = "记录退出意愿，继续观察"
+                forced_reason = "resume_until_time"
             elif t["mode"] == "target" and a.kind in ("abandon", "stop"):
                 a.exit_intent = True
                 if not can_end_early(t):
                     a.kind = "wait"
+                    forced_reason = "target_limit"
+                    a.label = "记录退出意愿，继续观察"
             elif t["mode"] == "natural" and a.kind == "complete":
                 a.kind = "stop"
             if not await tab.fresh(first, a) or time.monotonic() - started > 95:
+                t["stale_ms"] = t.get("stale_ms", 0) + round(
+                    (time.monotonic() - started) * 1000
+                )
+                t["stale_count"] = t.get("stale_count", 0) + 1
                 t.update(stale=t["stale"] + 1, message="画面已改变，丢弃旧动作")
                 self.db.save(t)
                 if t["stale"] >= 4:
@@ -259,22 +275,56 @@ class Worker:
                 self.skip_action(t, a, str(exc), started)
                 continue
             self.require(t)
-            t.pop("skipped", None)
+            elapsed = time.monotonic() - started
+            # A late model response cannot authorize another game input. A request
+            # to stop is a non-input and can still be recorded as such.
+            if (
+                t["minutes"] is not None
+                and t["seconds"] + elapsed >= t["minutes"] * 60
+                and requested not in ("stop", "abandon", "complete")
+            ):
+                t.update(
+                    seconds=round(t["seconds"] + elapsed, 2),
+                    cutoff_ms=round(elapsed * 1000),
+                    phase="analysis",
+                    finish="达到计划时长",
+                    message="正在生成个人报告",
+                )
+                self.db.save(t)
+                break
             key = uid()
             t.update(
                 pending={"id": key, "label": a.label, "time": time.time()},
                 message=a.label,
             )
             self.db.save(t)
-            await tab.send(a)
+            executing = time.monotonic()
+            settle = await tab.send(a)
+            sent = time.monotonic()
             last = await tab.frame()
             after = folder / f"{seq:04d}-after.png"
             after.write_bytes(last)
             await tab.checkpoint()
-            t["seconds"] = round(t["seconds"] + time.monotonic() - started, 2)
+            ended = time.monotonic()
+            t["seconds"] = round(t["seconds"] + ended - started, 2)
             changed = change(first, last) > 0.003
             event = dict(
-                **a.model_dump(),
+                **a.model_dump(include=set(Action.model_fields)),
+                requested_kind=requested,
+                forced_continue=bool(forced_reason),
+                forced_reason=forced_reason,
+                segment_start=seq == t.get("prior_steps", 0) + 1,
+                input_sent=a.kind in ("click", "drag", "nickname", "scroll"),
+                model=t.get("call_model"),
+                timing_ms=dict(
+                    capture=round((deciding - started) * 1000),
+                    inference=round((decided - deciding) * 1000),
+                    preflight=round((executing - decided) * 1000),
+                    execution=round((sent - executing) * 1000),
+                    settle=settle,
+                    readback=round((ended - sent) * 1000),
+                    simulated=None,
+                ),
                 seq=seq,
                 id=key,
                 device=t["device"],
@@ -291,10 +341,8 @@ class Worker:
             )
             if a.exit_intent or a.kind == "abandon":
                 t["first_intent"] = t["first_intent"] or seq
-            if a.memory:
-                t["memory"].append(
-                    {"event": seq, "text": a.memory, "emotion": a.emotion}
-                )
+            apply_observation(t, a, event)
+            t.pop("skipped", None)
             t["events"].append(event)
             t.update(pending=None, preview=after.name, observed=time.time(), stale=0)
             finish = self.finish_reason(t, a.kind, seq)

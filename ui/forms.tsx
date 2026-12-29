@@ -7,6 +7,7 @@ import {
   id,
   api,
   Plan,
+  PlayerPolicy,
   duration,
   activity,
 } from "./types";
@@ -175,6 +176,8 @@ export function CreatePlan({
   const [depth, level] = useState(copy?.depth || "初见");
   const [busy, load] = useState(false);
   const [resume, setResume] = useState(false);
+  const [policy, setPolicy] = useState<PlayerPolicy>("feedback-v1");
+  const playerPolicy = resume ? (copy?.player_policy ?? "classic") : policy;
   const [timeLimit, setTimeLimit] = useState({
     unlimited: copy?.unlimited_time ?? false,
     value: String(copy?.minutes ?? ""),
@@ -210,6 +213,7 @@ export function CreatePlan({
         players: choices,
         title: d.get("name"),
         source: resume ? copy?.id : null,
+        player_policy: s.supports_player_policy ? playerPolicy : undefined,
         unlimited_time: !resume && timeLimit.unlimited ? true : undefined,
         minutes: d.get("minutes") ? Number(d.get("minutes")) : null,
         steps: d.get("steps") ? Number(d.get("steps")) : null,
@@ -334,6 +338,27 @@ export function CreatePlan({
               </select>
             </label>
           </div>
+          {s.supports_player_policy && (
+            <label>
+              玩家策略
+              <select
+                aria-label="玩家策略"
+                disabled={resume}
+                value={playerPolicy}
+                onChange={(e) => setPolicy(e.target.value as PlayerPolicy)}
+              >
+                <option value="feedback-v1">反馈与记忆增强</option>
+                <option value="classic">经典策略</option>
+              </select>
+              <small>
+                {resume
+                  ? "原档续玩沿用发布时的策略与个人记忆。"
+                  : playerPolicy === "feedback-v1"
+                    ? "玩家会在下一步核对预期，记住线索，也可以修正自己的理解。"
+                    : "保留原来的行动方式，按固定间隔提取历史记忆。"}
+              </small>
+            </label>
+          )}
           {mode === "target" && (
             <label>
               玩家可见目标
@@ -395,7 +420,7 @@ export function CreatePlan({
               ? project.name +
                 " · " +
                 project.version +
-                "。本机依次运行，每名玩家使用独立会话。按项目策略将必要画面与摘要发送至订阅模型。"
+                "。每名玩家使用独立会话。按项目策略将必要画面与摘要发送至订阅模型。"
               : "当前项目禁止外发，或未确认支付隔离。请先检查项目设置。"}
           </aside>
         </div>

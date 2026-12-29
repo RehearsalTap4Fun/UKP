@@ -2,6 +2,7 @@
 
 import io
 import re
+import time
 from contextlib import AsyncExitStack
 from urllib.parse import urlsplit
 
@@ -261,4 +262,6 @@ class Browser:
         elif a.kind == "scroll":
             await mouse.move(*point)
             await mouse.wheel(0, (a.y - a.end_y) * self.h)
+        settling = time.monotonic()
         await self.page.wait_for_timeout(1800 if a.kind == "wait" else 900)
+        return round((time.monotonic() - settling) * 1000)
