@@ -172,6 +172,7 @@ export function ProviderSettings({
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState("");
   const [limit, setLimit] = useState<string>();
+  const [capping, setCapping] = useState(false);
   if (!s.provider) return null;
   async function save(change: object) {
     setSaving(true);
@@ -180,6 +181,7 @@ export function ProviderSettings({
       await api("settings", change);
       await refresh();
       setLimit(undefined);
+      setCapping(false);
       setResult("已保存");
     } catch (error) {
       setResult((error as Error).message);
@@ -187,7 +189,8 @@ export function ProviderSettings({
       setSaving(false);
     }
   }
-  const shown = limit ?? (s.budget_usd ? String(s.budget_usd) : "");
+  const capped = capping || !!s.budget_usd;
+  const shown = limit ?? String(s.budget_usd ?? 5);
   return (
     <section className="card pad parallel-settings">
       <header>
@@ -215,27 +218,56 @@ export function ProviderSettings({
       {s.provider === "claude" && (
         <>
           <div className="row">
-            <label htmlFor="budget">花费上限（美元，留空为不限）</label>
-            <input
-              id="budget"
-              type="number"
-              min="0.1"
-              step="0.1"
-              value={shown}
+            <label htmlFor="budget-mode">花费控制</label>
+            <select
+              id="budget-mode"
+              value={capped ? "capped" : "subscription"}
               disabled={saving}
-              onChange={(e) => setLimit(e.target.value)}
-            />
-            <button
-              className="primary"
-              disabled={saving || limit === undefined}
-              onClick={() => save({ budget_usd: limit ? Number(limit) : null })}
+              onChange={(e) => {
+                if (e.target.value === "capped") setCapping(true);
+                else if (s.budget_usd) save({ budget_usd: null });
+                else {
+                  setCapping(false);
+                  setLimit(undefined);
+                }
+              }}
             >
-              保存并重新计数
-            </button>
+              <option value="subscription">订阅模式（不限花费）</option>
+              <option value="capped">设花费上限</option>
+            </select>
           </div>
+          {capped && (
+            <div className="row">
+              <label htmlFor="budget">上限（美元）</label>
+              <input
+                id="budget"
+                type="number"
+                min="0.1"
+                max="1000"
+                step="0.1"
+                value={shown}
+                disabled={saving}
+                onChange={(e) => setLimit(e.target.value)}
+              />
+              <button
+                className="primary"
+                disabled={
+                  saving ||
+                  !(Number(shown) > 0) ||
+                  (!capping && limit === undefined)
+                }
+                onClick={() => save({ budget_usd: Number(shown) })}
+              >
+                保存并重新计数
+              </button>
+            </div>
+          )}
           <small>
             已用约 ${(s.spent_usd ?? 0).toFixed(2)}。金额由 Claude Code
-            按接口价折算，用来控制订阅额度，不是账单。达到上限后任务暂停等待，多人并行时可能略微超出。
+            按接口价折算，不是账单。
+            {capped
+              ? "达到上限后任务暂停等待，多人并行时可能略微超出。"
+              : "任务会一直用到订阅额度耗尽，再等额度恢复后继续。因上限暂停的任务也会自动继续。"}
           </small>
         </>
       )}

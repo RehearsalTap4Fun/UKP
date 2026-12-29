@@ -49,7 +49,7 @@ function usage(d: Partial<Device>) {
   const money =
     d.provider === "claude"
       ? ` · 已用约 $${(d.spent_usd ?? 0).toFixed(2)}` +
-        (d.budget_usd ? " / $" + d.budget_usd : "，不限额度")
+        (d.budget_usd ? " / $" + d.budget_usd : "，订阅模式")
       : "";
   return (
     `运行 ${d.running ?? 0} / ${d.max_parallel ?? 1} 人 · ` +
@@ -96,6 +96,7 @@ export function JoinDialog({
   const [busy, load] = useState(false);
   const [error, notify] = useState("");
   const [provider, choose] = useState(s.provider ?? "codex");
+  const [capped, cap] = useState(true);
   const [budget, limit] = useState("5");
   const joined = s.membership?.joined;
   async function submit(e: FormEvent) {
@@ -106,7 +107,7 @@ export function JoinDialog({
       await api("membership/join", {
         ...invite,
         provider,
-        budget_usd: provider === "claude" && budget ? Number(budget) : null,
+        budget_usd: provider === "claude" && capped ? Number(budget) : null,
       });
       await refresh();
       close();
@@ -137,11 +138,26 @@ export function JoinDialog({
           </label>
           {provider === "claude" && (
             <label>
-              花费上限（美元，留空为不限）
+              花费控制
+              <select
+                value={capped ? "capped" : "subscription"}
+                onChange={(e) => cap(e.target.value === "capped")}
+              >
+                <option value="subscription">订阅模式（不限花费）</option>
+                <option value="capped">设花费上限</option>
+              </select>
+              {!capped && <small>用到这台电脑的订阅额度耗尽为止。</small>}
+            </label>
+          )}
+          {provider === "claude" && capped && (
+            <label>
+              上限（美元）
               <input
                 type="number"
                 min="0.1"
+                max="1000"
                 step="0.1"
+                required
                 value={budget}
                 onChange={(e) => limit(e.target.value)}
               />
