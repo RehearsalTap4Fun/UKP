@@ -1,0 +1,264 @@
+"""A browser is an execution target, not a source of hidden game state."""
+
+import io
+import re
+from contextlib import AsyncExitStack
+from urllib.parse import urlsplit
+
+from PIL import Image, ImageChops, ImageDraw, ImageStat
+from playwright.async_api import Error, async_playwright
+
+from .gateway import Unavailable
+
+PAYMENT_PATH = re.compile(
+    r"/(?:payment|checkout|charge|pay|recharge)(?:/|$)", re.IGNORECASE
+)
+PAYMENT = re.compile(
+    r"充值|收银台|支付宝|微信支付|银行卡|信用卡|人民币|真实支付|现金支付|"
+    r"checkout|paypal|\b(?:RMB|CNY|USD)\b|[¥￥$€£]\s*\d|\d\s*元(?!宝)",
+    re.IGNORECASE | re.ASCII,
+)
+PAY_VERB = re.compile(r"支付|付款|付费|下单|提交订单|结算订单|pay now", re.IGNORECASE)
+GAME_CURRENCY = re.compile(
+    r"金币|银币|铜币|钻石|水晶|魂晶|元宝|代币|积分|coins?|gems?", re.IGNORECASE
+)
+ACCOUNT = re.compile(
+    r"密码|验证码|恢复码|存档码|密钥|凭证|退出登录|(?:注销|删除|重置)(?:账号|账户)|"
+    r"password|\b(?:token|secret)\b",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def protected_text(text):
+    # Explicit payment and account signals always take priority, even for coin bundles.
+    return bool(
+        ACCOUNT.search(text)
+        or PAYMENT.search(text)
+        or (PAY_VERB.search(text) and not GAME_CURRENCY.search(text))
+    )
+
+
+def origin(url):
+    u = urlsplit(url)
+    return (u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80))
+
+
+def change(a, b, region=None):
+    with Image.open(io.BytesIO(a)) as first, Image.open(io.BytesIO(b)) as last:
+        if first.size != last.size:
+            return 1
+        if region:
+            x, y = region
+            center = (int(first.width * x), int(first.height * y))
+            crop = (center[0] - 32, center[1] - 16, center[0] + 32, center[1] + 16)
+            first, last = first.crop(crop), last.crop(crop)
+        scale = (48, 36) if region else (128, 128)
+        diff = ImageChops.difference(
+            first.convert("RGB").resize(scale), last.convert("RGB").resize(scale)
+        )
+        return max(ImageStat.Stat(diff).mean) / 255
+
+
+class Browser:
+    capabilities = frozenset({"web"})
+
+    def __init__(self, db, t):
+        self.db, self.t = db, t
+        self.build = t["build"]
+        self.w, self.h = self.build["width"], self.build["height"]
+        self.state = db.root / "sessions" / (t["id"] + ".json")
+        self.state.parent.mkdir(exist_ok=True)
+        self.stack = AsyncExitStack()
+
+    async def __aenter__(self):
+        if self.t.get("parent") or self.t.get("events"):
+            if not self.state.is_file():
+                raise Unavailable("device", "原存档检查点缺失，禁止创建新存档")
+            # Older in-place resumes lack the check_alias flag set by Store.inherit.
+            if not self.t.get("check_alias"):
+                self.t["check_alias"] = self.t["alias"] in self.state.read_text(
+                    encoding="utf8"
+                )
+        try:
+            pw = await self.stack.enter_async_context(async_playwright())
+            for channel in ("chrome", "msedge", None):
+                try:
+                    b = await pw.chromium.launch(channel=channel, headless=True)
+                    break
+                except Error:
+                    if channel is None:
+                        raise Unavailable(
+                            "device", "请安装 Chrome、Edge 或 Playwright Chromium"
+                        )
+            self.stack.push_async_callback(b.close)
+            self.context = await b.new_context(
+                viewport={"width": self.w, "height": self.h},
+                locale="zh-CN",
+                storage_state=self.state if self.state.exists() else None,
+                accept_downloads=False,
+                service_workers="block",
+                permissions=[],
+            )
+            self.stack.push_async_callback(self.context.close)
+            await self.context.route("**/*", self.guard)
+            self.page = await self.context.new_page()
+            self.context.on("page", lambda page: page.close())
+            response = await self.page.goto(
+                self.build["url"], wait_until="domcontentloaded", timeout=22000
+            )
+            if not response or response.status >= 400:
+                raise Unavailable("device", "游戏地址暂时不可用")
+            await self.page.wait_for_timeout(1400)
+            return self
+        except BaseException:
+            await self.stack.aclose()
+            raise
+
+    async def __aexit__(self, *args):
+        await self.stack.aclose()
+
+    def restricted_url(self, url):
+        return origin(url) != origin(self.build["url"]) or bool(
+            PAYMENT_PATH.search(urlsplit(url).path)
+        )
+
+    async def guard(self, route):
+        if self.restricted_url(route.request.url):
+            await route.abort()
+        else:
+            await route.continue_()
+
+    async def same_player(self):
+        # The local verifier checks the generated test nickname, never forwarding it.
+        for _ in range(6):
+            if await self.page.evaluate(
+                r"(name)=>document.body.innerText.split(/[^a-z0-9_]+/i).includes(name)",
+                self.t["alias"],
+            ):
+                return True
+            await self.page.wait_for_timeout(500)
+        return False
+
+    async def checkpoint(self):
+        temp = self.state.with_suffix(".new")
+        await self.context.storage_state(path=temp, indexed_db=True)
+        temp.replace(self.state)
+
+    async def frame(self, observe=True):
+        if origin(self.page.url) != origin(self.build["url"]):
+            raise Unavailable("policy", "游戏已跳转到外部页面")
+        # Only privacy filtering uses the UI tree. Nothing from it goes to the player.
+        text_boxes = await self.page.evaluate(r"""() => {
+            const boxes=[];
+            for (const el of document.querySelectorAll('input,textarea,pre,code,span,div,p,b,li,strong')) {
+                const text=el.value || (el.childElementCount===0 ? el.textContent : '');
+                const secret=el.matches('input[type=password],input[autocomplete=one-time-code],input[readonly],textarea[readonly]')
+                    || /(?:存档码|验证码|密钥|凭证|手机号)\s*[:：]\s*\S+|[\w.+-]+@[\w.-]+\.\w+|(?:\d[ -]?){11}|[A-Za-z0-9_-]{14,}/i.test(text || '');
+                if (secret) {
+                    const b=el.getBoundingClientRect();
+                    if(b.width && b.height)boxes.push([b.x,b.y,b.right,b.bottom]);
+                }
+            }
+            return boxes;
+        }""")
+        # Keep the stack of fixed overlays for input safety, entirely inside the browser.
+        # A transparent blocker can intercept a click without changing the bitmap.
+        if observe:
+            if getattr(self, "surface", None):
+                await self.surface.dispose()
+            self.surface = await self.page.evaluate_handle("""() => {
+                const overlays = (x,y) => document.elementsFromPoint(x,y)
+                    .filter(e=>['fixed','sticky'].includes(getComputedStyle(e).position) ||
+                        e.matches('dialog,[aria-modal=true],[popover]'));
+                const initial=new Set([...document.querySelectorAll('*')].filter(e=>
+                    ['fixed','sticky'].includes(getComputedStyle(e).position) ||
+                    e.matches('dialog,[aria-modal=true],[popover]')));
+                const url=location.href;
+                return ([x,y])=>document.hasFocus() && location.href===url &&
+                    overlays(x,y).every(e=>initial.has(e));
+            }""")
+        image = await self.page.screenshot(type="png", timeout=7000, caret="hide")
+        boxes = text_boxes + [
+            [l * self.w, u * self.h, r * self.w, b * self.h]
+            for l, u, r, b in self.build["masks"]
+        ]
+        if not boxes:
+            return image
+        with Image.open(io.BytesIO(image)) as im:
+            draw = ImageDraw.Draw(im)
+            for rect in boxes:
+                draw.rectangle(rect, fill="#263340")
+            data = io.BytesIO()
+            im.save(data, format="PNG")
+            return data.getvalue()
+
+    async def fresh(self, old, action):
+        new = await self.frame(observe=False)
+        # A wait sends no input. A transition is precisely what we want to observe.
+        if action.kind == "wait":
+            return True
+        if action.kind in ("click", "drag", "nickname", "scroll"):
+            try:
+                if not await self.surface.evaluate(
+                    "(test,point)=>test(point)", self.coords(action.x, action.y)
+                ):
+                    return False
+            except Error:
+                return False
+        return change(old, new) < 0.105 and (
+            action.kind not in ("click", "nickname", "drag")
+            or change(old, new, (action.x, action.y)) < 0.125
+        )
+
+    def coords(self, x, y):
+        return min(round(self.w * x), self.w - 1), min(round(self.h * y), self.h - 1)
+
+    async def check(self, a):
+        if a.kind in {"stop", "wait", "abandon", "complete"}:
+            return
+        if protected_text(a.label):
+            raise Unavailable("policy", "涉及支付或账号安全")
+        if a.kind == "scroll":
+            return
+        for x, y in [(a.x, a.y)] + ([(a.end_x, a.end_y)] if a.kind == "drag" else []):
+            if any(l <= x <= r and u <= y <= b for l, u, r, b in self.build["masks"]):
+                raise Unavailable("policy", "不能在遮罩区域操作")
+            el = await self.page.evaluate(
+                """([x,y])=>{
+                const e=document.elementFromPoint(x,y);
+                if(!e) return null;
+                const b=e.closest('button,a,[role=button],input,textarea,iframe')||e;
+                return {text:(b.innerText||'').slice(0,150)+' '+(b.ariaLabel||'')+' '+(b.placeholder||''),
+                        blocked:b.matches('iframe,input[type=password],input[type=file],input[type=tel],input[autocomplete=one-time-code],a[download]'),
+                        href:b.matches('a[href]') ? new URL(b.getAttribute('href'),location.href).href : '',
+                        nickname:b.matches('input:not([type]),input[type=text],textarea')&&!b.readOnly};
+            }""",
+                self.coords(x, y),
+            )
+            if (
+                not el
+                or el["blocked"]
+                or (el["href"] and self.restricted_url(el["href"]))
+                or protected_text(el["text"])
+            ):
+                raise Unavailable("policy", "受保护控件或站外操作")
+            if a.kind == "nickname" and not el["nickname"]:
+                raise Unavailable("device", "未命中可用的昵称框")
+
+    async def send(self, a):
+        mouse = self.page.mouse
+        point = self.coords(a.x, a.y)
+        if a.kind in ("nickname", "click"):
+            await mouse.click(*point)
+            if a.kind == "nickname":
+                await self.page.keyboard.press("Control+A")
+                await self.page.keyboard.insert_text(self.t["alias"])
+        elif a.kind == "drag":
+            await mouse.move(*point)
+            await mouse.down()
+            await mouse.move(*self.coords(a.end_x, a.end_y), steps=18)
+            await mouse.up()
+        elif a.kind == "scroll":
+            await mouse.move(*point)
+            await mouse.wheel(0, (a.y - a.end_y) * self.h)
+        await self.page.wait_for_timeout(1800 if a.kind == "wait" else 900)

@@ -1,0 +1,259 @@
+"""Loopback UI API. Remote workers are not exposed in the single-host build."""
+
+import asyncio
+import re
+import secrets
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import Field, ValidationError
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from .analysis import comparison, markdown, validate_report
+from .gateway import Subscription, Unavailable
+from .grouping import Groupings
+from .schema import (
+    DIMENSIONS,
+    MAX_PLAYERS,
+    ExecutionSettings,
+    Identity,
+    Persona,
+    Plan,
+    Project,
+    Record,
+)
+from .store import Conflict, Store, allowed, prevents_restart
+from .worker import Worker
+
+
+class Control(Record):
+    verb: Literal["pause", "resume", "cancel"]
+
+
+class Description(Record):
+    project: Identity
+    description: str = Field(min_length=2, max_length=400)
+
+
+def create_app(root, run=True, *, restart_token=None, on_restart=None):
+    db = Store(root)
+    provider = Subscription(db)
+    groupings = Groupings(db, provider)
+    worker = Worker(db, provider, on_final=groupings.after_task)
+
+    async def probe():
+        with suppress(Unavailable):
+            await provider.check()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        jobs = []
+        if run:
+            db.recover()
+            groupings.recover()
+            jobs = [asyncio.create_task(worker.run()), asyncio.create_task(probe())]
+        try:
+            yield
+        finally:
+            for task in jobs:
+                task.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
+            await groupings.close()
+            db.db.close()
+
+    api = FastAPI(
+        title="UnknownPlayer",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    api.add_middleware(
+        TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"]
+    )
+
+    @api.middleware("http")
+    async def local(request: Request, next_handler):
+        if request.method != "GET" and request.headers.get("x-workbench") != "local":
+            return JSONResponse({"detail": "仅限本机工作台"}, 403)
+        if request.headers.get("sec-fetch-site") == "cross-site":
+            return JSONResponse({"detail": "禁止跨站访问"}, 403)
+        if worker.stopping and request.method != "GET":
+            return JSONResponse({"detail": "工作台正在重启，请稍后重试"}, 503)
+        resp = await next_handler(request)
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'"
+        )
+        if request.url.path.startswith("/v1"):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @api.exception_handler(Conflict)
+    async def problem(_, exc):
+        return JSONResponse({"detail": str(exc)}, 409)
+
+    @api.exception_handler(Unavailable)
+    async def unavailable(_, exc):
+        return JSONResponse({"detail": str(exc)}, 503)
+
+    @api.exception_handler(RequestValidationError)
+    @api.exception_handler(ValidationError)
+    async def invalid(_, exc):
+        issue = exc.errors()[0]
+        return JSONResponse(
+            {"detail": "请检查输入 · " + issue["msg"].removeprefix("Value error, ")},
+            422,
+        )
+
+    def public(t):
+        row = {k: v for k, v in t.items() if k not in {"lease", "pending", "alias"}}
+        if t["report"]:
+            row["report"] = validate_report(t, t["report"], db.root)
+        return row
+
+    @api.get("/v1/health")
+    async def health():
+        return {"app": "UnknownPlayer"}
+
+    @api.post("/v1/launcher/restart")
+    async def restart(request: Request):
+        if (
+            not on_restart
+            or not restart_token
+            or not secrets.compare_digest(
+                request.headers.get("x-launcher", "").encode(), restart_token.encode()
+            )
+        ):
+            raise HTTPException(403, "请使用当前工作台的启动器")
+        # No await between the idle check and closing admission to the worker.
+        if (
+            worker.running
+            or groupings.jobs
+            or provider.gate.locked()
+            or any(prevents_restart(t) for t in db.tasks())
+        ):
+            return {"status": "busy"}
+        worker.stopping = True
+        on_restart()
+        return {"status": "stopping"}
+
+    def overview(key, tasks):
+        result = comparison(tasks)
+        result["grouping"] = groupings.status(key, tasks, result["findings"])
+        return result
+
+    @api.get("/v1/state")
+    async def state():
+        tasks = [public(t) for t in db.tasks()]
+        return dict(
+            supports_unlimited_time=True,
+            max_parallel=db.parallel_limit(),
+            parallel_ceiling=MAX_PLAYERS,
+            projects=db.projects(),
+            players=db.all("player"),
+            audits={p["id"]: db.recent_audit(p["id"]) for p in db.projects()},
+            tasks=tasks,
+            plans=list(reversed(db.all("plan"))),
+            model=provider.model,
+            subscription=provider.status,
+            dimensions=DIMENSIONS,
+            comparisons={
+                p["id"]: overview(p["id"], [t for t in tasks if t["plan"] == p["id"]])
+                for p in db.all("plan")
+            },
+        )
+
+    @api.post("/v1/settings")
+    async def save_settings(settings: ExecutionSettings):
+        return db.set_parallel_limit(settings.max_parallel)
+
+    @api.post("/v1/subscription")
+    async def check():
+        return {"status": await provider.check()}
+
+    @api.post("/v1/projects")
+    async def save_project(project: Project):
+        return db.set_project(project)
+
+    @api.post("/v1/players")
+    async def save_player(player: Persona):
+        return db.set_player(player)
+
+    @api.post("/v1/players/parse")
+    async def parse(form: Description):
+        project = db.find("project", form.project)
+        if not project or not allowed(project):
+            raise Conflict("项目策略不允许使用订阅模型")
+        return await provider.persona(form.description, project)
+
+    @api.post("/v1/plans/{key}/publish")
+    async def publish(key: Identity, plan: Plan):
+        if worker.stopping:
+            raise HTTPException(503, "工作台正在重启，请稍后重试")
+        return db.publish(plan.model_copy(update={"id": key}), key)
+
+    @api.post("/v1/tasks/{key}/control")
+    async def control(key: Identity, change: Control):
+        if worker.stopping:
+            raise HTTPException(503, "工作台正在重启，请稍后重试")
+        task = db.control(key, change.verb)
+        if task["state"] == "cancelled":
+            groupings.after_task(task["plan"])
+        return public(task)
+
+    @api.post("/v1/reports/{key}/group")
+    async def group_report(key: Identity):
+        return groupings.start(key)
+
+    @api.get("/v1/frames/{key}/{name}")
+    async def frame(key: Identity, name: str):
+        t = db.get(key)
+        if name == "live.png":
+            if key in worker.live:
+                img, ts = worker.live[key]
+                return Response(
+                    img, media_type="image/png", headers={"X-Observed-At": str(ts)}
+                )
+            name = t.get("preview") or ""
+        if not re.fullmatch(r"\d{4,}-(before|after)\.png", name):
+            raise HTTPException(404)
+        path = db.root / "frames" / key / name
+        if not path.is_file():
+            raise HTTPException(404)
+        return FileResponse(path, media_type="image/png")
+
+    @api.get("/v1/reports/{key}")
+    async def get_report(key: Identity):
+        plan = db.find("plan", key)
+        if not plan:
+            raise HTTPException(404)
+        tasks = [public(t) for t in db.tasks(key)]
+        return {
+            **comparison(tasks),
+            "plan": plan,
+            "tasks": tasks,
+            "source": "AI 模拟体验",
+        }
+
+    @api.get("/v1/export/{key}")
+    async def export(key: Identity):
+        data = await get_report(key)
+        return Response(
+            markdown(data["plan"], data["tasks"]),
+            media_type="text/markdown",
+            headers={
+                "Content-Disposition": f'attachment; filename="UnknownPlayer-{key}.md"'
+            },
+        )
+
+    dist = Path(__file__).resolve().parents[1] / "dist"
+    if dist.exists():
+        api.mount("/", StaticFiles(directory=dist, html=True))
+    return api

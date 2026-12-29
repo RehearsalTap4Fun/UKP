@@ -1,0 +1,693 @@
+import { useState, FormEvent } from "react";
+import { Check, LoaderCircle, Wand2, Play, ShieldCheck } from "lucide-react";
+import {
+  State,
+  Project,
+  Player,
+  id,
+  api,
+  Plan,
+  duration,
+  activity,
+} from "./types";
+import { Dialog, Avatar } from "./common";
+type Base = {
+  close: () => void;
+  save: (route: string, body: unknown) => Promise<void>;
+};
+function Footer({
+  close,
+  submit,
+  disabled = false,
+}: {
+  close: () => void;
+  submit: string;
+  disabled?: boolean;
+}) {
+  return (
+    <footer>
+      <button type="button" className="outline" onClick={close}>
+        取消
+      </button>
+      <button type="submit" className="primary" disabled={disabled}>
+        {submit === "开始体验" ? <Play /> : <Check />}
+        {submit}
+      </button>
+    </footer>
+  );
+}
+type Limit = { unlimited: boolean; value: string };
+function PlanLimit({
+  name,
+  limit,
+  onChange,
+}: {
+  name: "minutes" | "steps";
+  limit: Limit;
+  onChange: (limit: Limit) => void;
+}) {
+  const time = name === "minutes";
+  return (
+    <div className="plan-limit">
+      <div className="limit-heading">
+        <label htmlFor={name}>
+          {time ? "每人最长时间（分钟）" : "每人最多动作数"}
+        </label>
+        <label className="safe">
+          <input
+            type="checkbox"
+            aria-label={time ? "时间不限" : "动作数不限"}
+            checked={limit.unlimited}
+            onChange={(e) =>
+              onChange({ ...limit, unlimited: e.target.checked })
+            }
+          />
+          不限
+        </label>
+      </div>
+      <input
+        id={name}
+        name={name}
+        type="number"
+        min={1}
+        max={time ? 240 : 500}
+        required={!time && !limit.unlimited}
+        disabled={limit.unlimited}
+        placeholder={limit.unlimited ? "不限" : time ? "按玩家档案" : "1–500"}
+        value={limit.unlimited ? "" : limit.value}
+        onChange={(e) => onChange({ ...limit, value: e.target.value })}
+      />
+    </div>
+  );
+}
+
+export function ParallelSettings({
+  s,
+  refresh,
+}: {
+  s: State;
+  refresh: () => Promise<void>;
+}) {
+  const [draft, setDraft] = useState<number>();
+  const [saving, setSaving] = useState(false);
+  const [result, setResult] = useState("");
+  const { running, queued } = activity(s.tasks);
+  const current = s.max_parallel;
+  const ceiling = s.parallel_ceiling;
+  if (!current || !ceiling)
+    return (
+      <section className="card pad">
+        <h2>本机并行体验</h2>
+        <p>当前后台仅支持串行体验。请在工作台空闲时双击 Start.cmd 升级。</p>
+      </section>
+    );
+  async function saveLimit() {
+    if (draft === undefined || saving) return;
+    setSaving(true);
+    setResult("");
+    try {
+      await api("settings", { max_parallel: draft });
+      await refresh();
+      setDraft(undefined);
+      setResult("已保存");
+    } catch (error) {
+      setResult((error as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <section className="card pad parallel-settings">
+      <header>
+        <h2>本机并行体验</h2>
+        <small>
+          {running} 人运行 · {queued} 人排队
+        </small>
+      </header>
+      <div className="row">
+        <label htmlFor="max-parallel">最多同时运行的角色数</label>
+        <select
+          id="max-parallel"
+          value={draft ?? current}
+          disabled={saving}
+          onChange={(e) => {
+            setDraft(Number(e.target.value));
+            setResult("");
+          }}
+        >
+          {Array.from({ length: ceiling }, (_, i) => (
+            <option key={i} value={i + 1}>
+              {i + 1} 人{i === 4 ? "（默认）" : i === 0 ? "（串行）" : ""}
+            </option>
+          ))}
+        </select>
+        <button
+          className="primary"
+          disabled={saving || draft === undefined || draft === current}
+          onClick={saveLimit}
+        >
+          {saving ? "保存中…" : "保存并发设置"}
+        </button>
+        <small role="status">{result}</small>
+      </div>
+      <small>
+        所有项目和计划共用此上限。调高后自动补位。调低时保留正在运行的角色，人数低于新上限后再补位。
+      </small>
+      <small>
+        每个角色独立运行浏览器，共用同一订阅。并行人数越多，通常占用的内存越多，额度消耗也越快。
+      </small>
+    </section>
+  );
+}
+
+export function CreatePlan({
+  s,
+  project,
+  close,
+  save,
+  copy,
+}: { s: State; project: Project; copy?: Plan } & Base) {
+  const [key] = useState(id);
+  const [selected, set] = useState<string[]>(
+    copy?.players.map((p) => p.id) ?? s.players.slice(0, 2).map((p) => p.id),
+  );
+  const [mode, choose] = useState(copy?.mode || "natural");
+  const [depth, level] = useState(copy?.depth || "初见");
+  const [busy, load] = useState(false);
+  const [resume, setResume] = useState(false);
+  const [timeLimit, setTimeLimit] = useState({
+    unlimited: copy?.unlimited_time ?? false,
+    value: String(copy?.minutes ?? ""),
+  });
+  const [stepLimit, setStepLimit] = useState({
+    unlimited: copy?.steps == null,
+    value: String(copy?.steps ?? 12),
+  });
+  const old =
+    copy?.mode === "natural" && copy.build.revision === project.revision
+      ? s.tasks.filter(
+          (t) =>
+            t.plan === copy.id &&
+            t.state === "done" &&
+            t.seconds < t.player.session * 60 &&
+            !s.tasks.some(
+              (v) =>
+                v.parent === t.id &&
+                (v.state !== "cancelled" || v.events.length > t.events.length),
+            ),
+        )
+      : [];
+  const profiles = resume ? old.map((t) => t.player) : s.players;
+  const choices = profiles.filter((p) => selected.includes(p.id));
+  const publish = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const d = new FormData(e.currentTarget);
+    load(true);
+    try {
+      await save("plans/" + key + "/publish", {
+        project: project.id,
+        project_revision: project.revision,
+        players: choices,
+        title: d.get("name"),
+        source: resume ? copy?.id : null,
+        unlimited_time: !resume && timeLimit.unlimited ? true : undefined,
+        minutes: d.get("minutes") ? Number(d.get("minutes")) : null,
+        steps: d.get("steps") ? Number(d.get("steps")) : null,
+        mode: resume ? "natural" : mode,
+        depth,
+        goal: d.get("goal") || "",
+        question: d.get("question"),
+      });
+    } finally {
+      load(false);
+    }
+  };
+  const ok = project.safe && project.policy !== "private";
+  const needsRestart =
+    !resume && timeLimit.unlimited && !s.supports_unlimited_time;
+  return (
+    <Dialog title={copy ? "复用体验计划" : "新建体验计划"} close={close}>
+      <form onSubmit={publish}>
+        <div className="fields">
+          <label>
+            计划名称
+            <input
+              name="name"
+              required
+              maxLength={48}
+              defaultValue={
+                copy
+                  ? copy.title.slice(0, 43) + " 复测"
+                  : project.name + " · 首次体验"
+              }
+            />
+          </label>
+          {copy && (
+            <label>
+              开始方式
+              <select
+                value={resume ? "resume" : "new"}
+                onChange={(e) => {
+                  const on = e.target.value === "resume";
+                  setResume(on);
+                  set(
+                    on
+                      ? old.map((t) => t.player.id)
+                      : copy.players.map((p) => p.id),
+                  );
+                  if (on) choose("natural");
+                }}
+              >
+                <option value="new">全新存档 · 重新体验</option>
+                <option value="resume" disabled={!old.length}>
+                  {old.length
+                    ? "沿用原存档与记忆 · 补足档案时长"
+                    : "目前没有可续玩的存档"}
+                </option>
+              </select>
+            </label>
+          )}
+          <div className="form-label">
+            选择 AI 玩家
+            <small>
+              已选 {choices.length} 人 ·{" "}
+              {s.max_parallel
+                ? "本机最多 " + s.max_parallel + " 人同时运行"
+                : "当前后台串行运行"}
+            </small>
+          </div>
+          <div className="choose">
+            {profiles.map((p) => (
+              <button
+                type="button"
+                key={p.id}
+                className={selected.includes(p.id) ? "picked" : ""}
+                onClick={() =>
+                  set(
+                    selected.includes(p.id)
+                      ? selected.filter((v) => v !== p.id)
+                      : [...selected, p.id],
+                  )
+                }
+              >
+                <Avatar p={p} size={32} />
+                <div>
+                  <b>{p.name}</b>
+                  <small>
+                    {p.archetype} ·{" "}
+                    {resume
+                      ? "剩 " +
+                        duration(
+                          Math.ceil(
+                            p.session * 60 -
+                              (old.find((t) => t.player.id === p.id)?.seconds ||
+                                0),
+                          ),
+                        )
+                      : timeLimit.unlimited
+                        ? "不限时"
+                        : p.session + " 分钟"}
+                  </small>
+                </div>
+                {selected.includes(p.id) && <Check />}
+              </button>
+            ))}
+          </div>
+          <div className="pair">
+            <label>
+              体验模式
+              <select
+                disabled={resume}
+                value={mode}
+                onChange={(e) => choose(e.target.value)}
+              >
+                <option value="natural">自然游玩</option>
+                <option value="target">指定目标</option>
+              </select>
+            </label>
+            <label>
+              期望深度
+              <select value={depth} onChange={(e) => level(e.target.value)}>
+                {["初见", "完整循环", "策略探索", "长期体验"].map((x) => (
+                  <option key={x}>{x}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          {mode === "target" && (
+            <label>
+              玩家可见目标
+              <input
+                required
+                name="goal"
+                placeholder="如：完成第一次挑战"
+                defaultValue={copy?.goal}
+              />
+            </label>
+          )}
+          <label>
+            研究问题 <small>仅分析师可见</small>
+            <input
+              name="question"
+              placeholder="例如，新手在什么环节容易迷失方向？"
+              maxLength={500}
+              defaultValue={copy?.question}
+            />
+          </label>
+          {resume ? (
+            <p className="muted">
+              沿用原档案和游戏进度，累计已玩时间。不限步数，记录退出意愿并继续体验到档案时长。原报告单独保留。
+            </p>
+          ) : (
+            <div>
+              <div className="pair plan-limits">
+                <PlanLimit
+                  name="minutes"
+                  limit={timeLimit}
+                  onChange={setTimeLimit}
+                />
+                <PlanLimit
+                  name="steps"
+                  limit={stepLimit}
+                  onChange={setStepLimit}
+                />
+              </div>
+              <small className="limit-hint" aria-live="polite">
+                {!timeLimit.unlimited
+                  ? "时间留空时按各自档案时长，填写后取两者中较短的时间。"
+                  : !stepLimit.unlimited
+                    ? "不受档案时长限制，达到动作数上限时自动结束。"
+                    : mode === "target"
+                      ? "即使未达成目标，AI 玩家也可自主结束。你也可以在工作台取消任务。"
+                      : "AI 玩家可自主结束体验，你也可以在工作台取消任务。"}
+              </small>
+              {needsRestart && (
+                <small className="danger" role="alert">
+                  当前后台版本不支持不限时。请在工作台空闲时双击 Start.cmd
+                  自动重启。
+                </small>
+              )}
+            </div>
+          )}
+          <aside className="hint">
+            <ShieldCheck />
+            {ok
+              ? project.name +
+                " · " +
+                project.version +
+                "。本机依次运行，每名玩家使用独立会话。按项目策略将必要画面与摘要发送至订阅模型。"
+              : "当前项目禁止外发，或未确认支付隔离。请先检查项目设置。"}
+          </aside>
+        </div>
+        <Footer
+          close={close}
+          disabled={!ok || busy || !choices.length || needsRestart}
+          submit="开始体验"
+        />
+      </form>
+    </Dialog>
+  );
+}
+export function EditPlayer({
+  p,
+  project,
+  close,
+  save,
+}: { p?: Player; project: Project } & Base) {
+  const [a, set] = useState<Player>(
+    p || {
+      id: id(),
+      name: "",
+      archetype: "自定义玩家",
+      experience: "第一次接触本作",
+      motivation: "",
+      style: "",
+      avatar: 5,
+      patience: 50,
+      reading: 50,
+      strategy: 50,
+      spend: 0,
+      session: 15,
+      version: 1,
+    },
+  );
+  const [busy, load] = useState(false),
+    [error, msg] = useState(""),
+    [text, write] = useState("");
+  const parse = async () => {
+    load(true);
+    msg("");
+    try {
+      const draft = await api<Player>("players/parse", {
+        project: project.id,
+        description: text,
+      });
+      set({ ...draft, id: a.id, version: a.version, avatar: a.avatar });
+    } catch (e) {
+      msg(String(e));
+    } finally {
+      load(false);
+    }
+  };
+  return (
+    <Dialog title={p ? "编辑玩家档案" : "创建 AI 玩家"} close={close}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          save("players", { ...a, project: project.id });
+        }}
+      >
+        <div className="fields">
+          <label>
+            用一句话生成档案 <small>仅发送这段描述，请勿填写隐私信息</small>
+          </label>
+          <div className="row">
+            <input
+              placeholder="如：午休玩十分钟，喜欢收集，不爱看教程"
+              value={text}
+              maxLength={400}
+              onChange={(e) => write(e.target.value)}
+            />
+            <button
+              type="button"
+              className="outline"
+              disabled={
+                busy ||
+                text.trim().length < 2 ||
+                project.policy === "private" ||
+                !project.safe
+              }
+              onClick={parse}
+            >
+              {busy ? <LoaderCircle className="spin" /> : <Wand2 />}生成预览
+            </button>
+          </div>
+          {error && <p className="danger">{error}</p>}
+          <div className="row">
+            {Array.from({ length: 6 }, (_, avatar) => (
+              <button
+                key={avatar}
+                type="button"
+                className={
+                  "portrait " + (a.avatar === avatar ? "selected" : "")
+                }
+                onClick={() => set({ ...a, avatar })}
+              >
+                <Avatar p={{ ...a, avatar }} />
+              </button>
+            ))}
+          </div>
+          <div className="pair">
+            {(
+              [
+                ["name", "昵称"],
+                ["archetype", "玩家类型"],
+                ["experience", "游戏阅历"],
+                ["motivation", "核心动机"],
+              ] as const
+            ).map(([k, title]) => (
+              <label key={k}>
+                {title}
+                <input
+                  required
+                  value={a[k]}
+                  maxLength={["name", "archetype"].includes(k) ? 48 : 600}
+                  onChange={(e) => set({ ...a, [k]: e.target.value })}
+                />
+              </label>
+            ))}
+          </div>
+          <label>
+            偏好与约束
+            <input
+              value={a.style}
+              placeholder="喜欢探索，重视操作反馈…"
+              onChange={(e) => set({ ...a, style: e.target.value })}
+            />
+          </label>
+          {(
+            [
+              ["reading", "阅读意愿"],
+              ["patience", "耐心"],
+              ["strategy", "策略倾向"],
+            ] as const
+          ).map(([k, l]) => (
+            <div key={k} className="row">
+              <span>{l}</span>
+              <input
+                aria-label={l}
+                type="range"
+                min={0}
+                max={100}
+                value={a[k]}
+                onChange={(e) => set({ ...a, [k]: Number(e.target.value) })}
+              />
+              <b>{a[k]}</b>
+            </div>
+          ))}
+          <div className="pair">
+            <label>
+              单次游玩（分钟）
+              <input
+                type="number"
+                required
+                value={a.session}
+                min={1}
+                max={240}
+                onChange={(e) => set({ ...a, session: +e.target.value })}
+              />
+            </label>
+            <label>
+              模拟月消费（元）
+              <input
+                type="number"
+                value={a.spend}
+                min={0}
+                onChange={(e) => set({ ...a, spend: +e.target.value })}
+              />
+            </label>
+          </div>
+          <small>保存后仅影响新计划。已有玩家的记忆和体验记录保持独立。</small>
+        </div>
+        <Footer close={close} submit="保存档案" disabled={busy} />
+      </form>
+    </Dialog>
+  );
+}
+export function EditProject({ p, save, close }: { p?: Project } & Base) {
+  const [a, set] = useState<Project>(
+    p || {
+      name: "",
+      url: "",
+      version: "Web 1.0",
+      id: id(),
+      revision: 0,
+      policy: "private",
+      masks: [],
+      safe: false,
+      width: 440,
+      height: 820,
+    },
+  );
+  const [mask, value] = useState(a.masks.map((v) => v.join(",")).join("\n"));
+  return (
+    <Dialog title={p ? "项目设置" : "新建游戏项目"} close={close}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          save("projects", {
+            ...a,
+            masks: mask.trim()
+              ? mask
+                  .trim()
+                  .split("\n")
+                  .map((s) => s.split(/[,，]/).map(Number))
+              : [],
+          });
+        }}
+      >
+        <div className="fields">
+          <div className="pair">
+            <label>
+              游戏名称
+              <input
+                value={a.name}
+                required
+                maxLength={48}
+                onChange={(e) => set({ ...a, name: e.target.value })}
+              />
+            </label>
+            <label>
+              版本标识
+              <input
+                value={a.version}
+                required
+                onChange={(e) => set({ ...a, version: e.target.value })}
+              />
+            </label>
+          </div>
+          <label>
+            Web 游戏入口
+            <input
+              value={a.url}
+              type="url"
+              required
+              placeholder="https://…"
+              onChange={(e) => set({ ...a, url: e.target.value, safe: false })}
+            />
+          </label>
+          <div className="pair">
+            {(["width", "height"] as const).map((k) => (
+              <label key={k}>
+                视口{k === "width" ? "宽度" : "高度"}（px）
+                <input
+                  type="number"
+                  required
+                  min={k === "width" ? 320 : 360}
+                  max={k === "width" ? 1440 : 1000}
+                  value={a[k]}
+                  onChange={(e) => set({ ...a, [k]: Number(e.target.value) })}
+                />
+              </label>
+            ))}
+          </div>
+          <label>
+            项目数据策略
+            <select
+              value={a.policy}
+              onChange={(e) =>
+                set({ ...a, policy: e.target.value as Project["policy"] })
+              }
+            >
+              <option value="private">保密级 · 禁止云端推理</option>
+              <option value="internal">内部级 · 仅发送指定遮罩后的画面</option>
+              <option value="public">公开级 · 允许必要游戏帧及摘要</option>
+            </select>
+          </label>
+          <label>
+            额外遮罩区域 <small>左、上、右、下用 0~1 比例，每行一个矩形</small>
+            <textarea
+              required={a.policy === "internal"}
+              value={mask}
+              placeholder="0,0,0.3,0.1"
+              onChange={(e) => value(e.target.value)}
+            />
+          </label>
+          <label className="safe">
+            <input
+              type="checkbox"
+              checked={a.safe}
+              onChange={(e) => set({ ...a, safe: e.target.checked })}
+            />
+            我已确认游戏获准测试、无真实扣款风险，且允许按以上策略处理数据。
+          </label>
+          <aside className="hint">
+            <ShieldCheck />
+            请勿使用个人账号或在游戏中输入敏感信息。已存档画面保留在本机。修改项目会停止该项目未结束的任务。
+          </aside>
+        </div>
+        <Footer close={close} submit="保存项目" />
+      </form>
+    </Dialog>
+  );
+}

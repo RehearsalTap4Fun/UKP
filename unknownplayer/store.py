@@ -1,0 +1,521 @@
+"""Single-writer SQLite repository. A task is an immutable plan snapshot plus its journal."""
+
+import json
+import shutil
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from threading import RLock
+
+from .schema import TEMPLATES, ExecutionSettings, Project, uid
+
+
+class Conflict(Exception):
+    pass
+
+
+FINAL = {"done", "cancelled", "failed"}
+
+
+def prevents_restart(task):
+    return bool(
+        task.get("lease")
+        or task.get("pending")
+        or task.get("state") not in FINAL | {"paused", "blocked"}
+    )
+
+
+PILOT_FILE = Path(__file__).resolve().parents[1] / "pilot.local.json"
+
+
+def initial_project():
+    data = (
+        json.loads(PILOT_FILE.read_text(encoding="utf-8-sig"))
+        if PILOT_FILE.is_file()
+        else dict(name="我的游戏", url="https://example.invalid/", version="Web 试点")
+    )
+    return Project(**data, id="pilot", revision=1)
+
+
+def dump(data):
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def allowed(project):
+    return project["policy"] != "private" and project["safe"]
+
+
+class Store:
+    def __init__(self, root):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.lock = RLock()
+        self.db = sqlite3.connect(
+            self.root / "studio.sqlite", check_same_thread=False, timeout=10
+        )
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS objects(kind TEXT,id TEXT,body TEXT,PRIMARY KEY(kind,id))"
+        )
+        with self.tx():
+            if not self.all("project"):
+                self.put("project", initial_project().model_dump())
+                for item in TEMPLATES:
+                    self.put("player", item)
+
+    @contextmanager
+    def tx(self):
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            yield
+
+    def put(self, kind, row):
+        self.db.execute(
+            "INSERT INTO objects VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body",
+            (kind, row["id"], dump(row)),
+        )
+
+    def all(self, kind):
+        with self.lock:
+            return [
+                json.loads(r[0])
+                for r in self.db.execute(
+                    "SELECT body FROM objects WHERE kind=? ORDER BY rowid", (kind,)
+                )
+            ]
+
+    def find(self, kind, key):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT body FROM objects WHERE kind=? AND id=?", (kind, key)
+            ).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def projects(self):
+        return self.all("project")
+
+    def parallel_limit(self):
+        settings = self.find("settings", "local")
+        return settings["max_parallel"] if settings else 5
+
+    def set_parallel_limit(self, limit):
+        settings = ExecutionSettings(max_parallel=limit).model_dump()
+        with self.tx():
+            self.put("settings", {"id": "local", **settings})
+        return settings
+
+    def tasks(self, plan=None):
+        return [t for t in self.all("task") if not plan or t["plan"] == plan]
+
+    def get(self, key):
+        task = self.find("task", key)
+        if not task:
+            raise Conflict("没有此任务")
+        return task
+
+    def recent_audit(self, project):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT body FROM objects WHERE kind=? ORDER BY rowid DESC LIMIT 6",
+                ("audit:" + project,),
+            )
+            return [json.loads(row[0]) for row in rows]
+
+    @contextmanager
+    def outbound(self, project, kind, task, frames):
+        # This check runs after queueing and authentication, immediately before launch.
+        key = "audit:" + project["id"]
+        with self.tx():
+            current = self.find("project", project["id"])
+            permit = bool(
+                current
+                and allowed(current)
+                and current["revision"] == project["revision"]
+                and (
+                    task is None
+                    or (self.valid(task) and task["project"] == project["id"])
+                )
+            )
+            row = dict(
+                id=uid(),
+                time=time.time(),
+                revision=project["revision"],
+                kind=kind,
+                frames=frames,
+                task=task["id"] if task else None,
+                result="started" if permit else "denied",
+            )
+            self.put(key, row)
+        if not permit:
+            raise Conflict("任务或项目权限已变更，未向模型发送数据")
+        try:
+            yield
+            row["result"] = "ok"
+        except BaseException as exc:
+            row["result"] = getattr(exc, "cause", "interrupted")
+            raise
+        finally:
+            with self.tx():
+                self.put(key, row)
+
+    def set_player(self, item):
+        with self.tx():
+            old = self.find("player", item.id)
+            if not self.find("project", item.project) or (
+                old and old.get("project", "pilot") != item.project
+            ):
+                raise Conflict("玩家档案不属于当前项目")
+            if old and item.version != old["version"]:
+                raise Conflict("档案已更新，请刷新")
+            new = item.model_dump()
+            new["version"] = old["version"] + 1 if old else 1
+            self.put("player", new)
+            return new
+
+    def set_project(self, item):
+        with self.tx():
+            old = self.find("project", item.id)
+            if old and old["revision"] != item.revision:
+                raise Conflict("项目已更新，请刷新")
+            new = item.model_dump()
+            new["revision"] = (old or {}).get("revision", 0) + 1
+            self.put("project", new)
+            if not old:
+                for preset in TEMPLATES:
+                    self.put("player", {**preset, "id": uid(), "project": item.id})
+            for t in self.tasks():
+                if t["project"] == item.id and t["state"] not in FINAL:
+                    t.update(
+                        state="blocked",
+                        message="项目策略或游戏版本已变更，请核对后恢复",
+                        cause="policy",
+                        lease=None,
+                    )
+                    self.put("task", t)
+            return new
+
+    def continuation(self, source, project, players):
+        plan = self.find("plan", source)
+        if (
+            not plan
+            or plan["project"] != project["id"]
+            or plan["build"] != project
+            or plan["mode"] != "natural"
+        ):
+            raise Conflict("原计划的项目、版本、策略或模式不兼容")
+        previous = {t["player"]["id"]: t for t in self.tasks(source)}
+        linked = {
+            t.get("parent")
+            for t in self.tasks()
+            if t["state"] != "cancelled"
+            or len(t["events"]) > t.get("prior_steps", 0)
+            or t.get("pending")
+        }
+        result = {}
+        for player in players:
+            t = previous.get(player["id"])
+            if (
+                not t
+                or t["player"] != player
+                or t["state"] != "done"
+                or t["pending"]
+                or not t["events"]
+                or t["id"] in linked
+            ):
+                raise Conflict("请使用已完成且未续玩的原始玩家和存档")
+            if t["seconds"] >= player["session"] * 60:
+                raise Conflict(player["name"] + "已达到档案时长")
+            state = self.root / "sessions" / (t["id"] + ".json")
+            folder = self.root / "frames" / t["id"]
+            if not state.is_file() or any(
+                not (folder / e[k]).is_file()
+                for e in t["events"]
+                for k in ("before", "after")
+            ):
+                raise Conflict("缺少检查点或回放帧，不能沿用存档")
+            try:
+                storage = json.loads(state.read_text(encoding="utf8"))
+                if not isinstance(storage, dict) or not (
+                    storage.get("origins") or storage.get("cookies")
+                ):
+                    raise ValueError()
+            except (ValueError, OSError):
+                raise Conflict("浏览器检查点无效")
+            result[player["id"]] = t
+        return result
+
+    def inherit(self, old, new):
+        # Fork an immutable, task-local checkpoint. The original history stays readable.
+        src = self.root / "frames" / old["id"]
+        dst = self.root / "frames" / new["id"]
+        dst.mkdir()
+        for event in old["events"]:
+            for k in ("before", "after"):
+                shutil.copyfile(src / event[k], dst / event[k])
+        sessions = self.root / "sessions"
+        old_state = sessions / (old["id"] + ".json")
+        shutil.copyfile(old_state, sessions / (new["id"] + ".json"))
+        new.update(
+            parent=old["id"],
+            prior_steps=len(old["events"]),
+            prior_seconds=old["seconds"],
+            check_alias=old["alias"] in old_state.read_text(encoding="utf8"),
+            **{
+                k: old[k]
+                for k in (
+                    "alias",
+                    "memory",
+                    "events",
+                    "seconds",
+                    "preview",
+                    "attempt",
+                    "first_intent",
+                )
+            },
+        )
+
+    def publish(self, item, key):
+        raw = item.model_dump()
+        signature = dump({k: v for k, v in raw.items() if k != "id"})
+        with self.tx():
+            prev = self.find("request", key)
+            if prev:
+                if prev["signature"] != signature:
+                    raise Conflict("相同请求号的内容不同")
+                return self.find("plan", prev["ref"])
+            if self.find("plan", item.id):
+                raise Conflict("计划已发布")
+            project = self.find("project", item.project)
+            if not project or not allowed(project):
+                raise Conflict("外发受限或未确认无真实扣款能力")
+            if item.project_revision not in (None, project["revision"]):
+                raise Conflict("项目版本发生变化")
+            for player in item.players:
+                saved = self.find("player", player.id)
+                if player.project != item.project or (
+                    saved and saved.get("project", "pilot") != item.project
+                ):
+                    raise Conflict("请使用本项目的玩家档案")
+            previous = (
+                self.continuation(item.source, project, raw["players"])
+                if item.source
+                else {}
+            )
+            now = time.time()
+            raw.update(created=now, build=project, owner="local", revision=1)
+            self.put("plan", raw)
+            # The separate marker distinguishes new plans from history without
+            # changing the plan snapshot, JSON export or idempotent retries.
+            if len(item.players) > 1:
+                self.put("grouping", {"id": item.id, "state": "pending"})
+            self.put("request", {"id": key, "signature": signature, "ref": item.id})
+            for player in raw["players"]:
+                task = dict(
+                    id=uid(),
+                    plan=item.id,
+                    project=item.project,
+                    build=project,
+                    player=player,
+                    state="queued",
+                    phase="play",
+                    message="",
+                    cause="",
+                    lease=None,
+                    slot="local",
+                    required=["web"],
+                    device=None,
+                    owner="local",
+                    attempt=0,
+                    events=[],
+                    memory=[],
+                    created=now,
+                    updated=now,
+                    seconds=0,
+                    preview=None,
+                    pending=None,
+                    report=None,
+                    finish="",
+                    mode=item.mode,
+                    goal=item.goal if item.mode == "target" else "",
+                    max_steps=item.steps,
+                    minutes=None
+                    if item.unlimited_time
+                    else min(item.minutes or player["session"], player["session"]),
+                    model="Codex · ChatGPT",
+                    alias="UP" + uid()[:6],
+                    first_intent=None,
+                    stale=0,
+                )
+                if item.source:
+                    self.inherit(previous[player["id"]], task)
+                self.put("task", task)
+            return raw
+
+    def wake(self, now=None):
+        now = now or time.time()
+        with self.tx():
+            for t in self.tasks():
+                if (
+                    t["state"] == "waiting"
+                    and t.get("next", 0) <= now
+                    and t["cause"] in ("quota", "retry")
+                ):
+                    t.update(state="queued", message="重新检测订阅与现场")
+                    self.put("task", t)
+
+    def recover(self):
+        with self.tx():
+            for t in self.tasks():
+                if t["state"] in ("running", "pausing", "cancelling"):
+                    cancel = t["state"] == "cancelling"
+                    t.update(
+                        state="cancelled" if cancel else "paused",
+                        lease=None,
+                        cause="restart",
+                        message="上次执行中断，恢复前将核对现场",
+                    )
+                    self.put("task", t)
+
+    def claim(self, device, capabilities=("web",), *, slot="local"):
+        now = time.time()
+        with self.tx():
+            tasks = self.tasks()
+            # A local setting spans all projects. Count pausing jobs until release.
+            active = [t for t in tasks if t["lease"]]
+            if len(active) >= self.parallel_limit() or any(
+                t["lease"]["device"] == device and t.get("slot", "local") == slot
+                for t in active
+            ):
+                return None
+            if any(
+                t["state"] == "waiting" and t["cause"] == "quota" and t["next"] > now
+                for t in tasks
+            ):
+                return None
+            for t in tasks:
+                if not set(t.get("required", ["web"])).issubset(capabilities):
+                    continue
+                if t["state"] != "queued" or not allowed(t["build"]):
+                    continue
+                t.update(
+                    state="running",
+                    device=device,
+                    slot=slot,
+                    cause="",
+                    message="",
+                    attempt=t["attempt"] + 1,
+                    updated=now,
+                    lease=dict(id=uid(), device=device, expires=now + 30),
+                )
+                self.put("task", t)
+                return t
+        return None
+
+    def owns(self, t, current):
+        return (
+            current["lease"]
+            and t["lease"]
+            and current["lease"]["id"] == t["lease"]["id"]
+        )
+
+    def valid(self, t):
+        now = self.get(t["id"])
+        return bool(
+            self.owns(t, now)
+            and now["state"] == "running"
+            and now["lease"]["expires"] > time.time()
+        )
+
+    def renew(self, t):
+        with self.tx():
+            if not self.valid(t):
+                return False
+            current = self.get(t["id"])
+            current["lease"]["expires"] = time.time() + 30
+            self.put("task", current)
+            return True
+
+    def save(self, t):
+        with self.tx():
+            if not self.valid(t):
+                raise Conflict("任务已停止或租约已失效")
+            t["updated"] = time.time()
+            t["lease"] = self.get(t["id"])["lease"] if t["state"] == "running" else None
+            self.put("task", t)
+
+    def suspend(self, t, cause, detail, delay=0):
+        t.update(
+            state="waiting" if delay else "blocked",
+            cause=cause,
+            message=detail,
+            next=time.time() + delay,
+        )
+        self.save(t)
+
+    def control(self, key, verb):
+        with self.tx():
+            t = self.get(key)
+            active = bool(t["lease"])
+            if t["state"] in FINAL or t["state"] == "cancelling":
+                raise Conflict("任务已经结束")
+            if verb == "pause":
+                t.update(
+                    state="pausing" if active else "paused",
+                    message="手动暂停",
+                    cause="manual",
+                )
+            elif verb == "cancel":
+                t.update(
+                    state="cancelling" if active else "cancelled",
+                    message="已取消",
+                    cause="manual",
+                )
+            elif verb == "resume" and not active:
+                p = self.find("project", t["project"])
+                if not allowed(p) or any(
+                    t["build"][k] != p[k] for k in ("url", "version", "width", "height")
+                ):
+                    raise Conflict("当前环境或安全策略与原计划不兼容")
+                if (
+                    t["build"]["policy"] != p["policy"]
+                    or t["build"]["masks"] != p["masks"]
+                ):
+                    raise Conflict("数据边界已变更，请按新策略另建计划")
+                t.update(state="queued", message="", cause="", build=p, stale=0)
+            else:
+                raise Conflict("当前状态不支持此操作")
+            t["updated"] = time.time()
+            self.put("task", t)
+            return t
+
+    def release(self, t):
+        with self.tx():
+            row = self.get(t["id"])
+            if not self.owns(t, row):
+                return
+            row.update(
+                lease=None,
+                state={"pausing": "paused", "cancelling": "cancelled"}.get(
+                    row["state"], "blocked"
+                ),
+            )
+            if row["state"] == "blocked":
+                row.update(cause="device", message="执行端中断，等待核对")
+            self.put("task", row)
+
+    def receipt(self, t, action_id):
+        """Commit a single matching receipt without ever undoing a concurrent stop."""
+        with self.tx():
+            cur = self.get(t["id"])
+            if not self.owns(t, cur) or (cur["pending"] or {}).get("id") != action_id:
+                raise Conflict("执行代号或动作回执失效")
+            if t["events"][-1]["id"] != action_id or len(cur["events"]) + 1 != len(
+                t["events"]
+            ):
+                raise Conflict("动作序号不连续")
+            if cur["state"] != "running":
+                for field in ("state", "message", "cause"):
+                    t[field] = cur[field]
+            t.update(lease=cur["lease"], pending=None, updated=time.time())
+            self.put("task", t)
