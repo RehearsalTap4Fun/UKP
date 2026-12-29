@@ -354,6 +354,11 @@ def create_hub_app(hub):
         device = hub.authorize(request)
         return hub.sync(device, await read(request, Sync, 500_000))
 
+    @app.post("/v1/device/leave")
+    async def leave(request: Request):
+        hub.remove(hub.authorize(request)["id"])
+        return {"ok": True}
+
     @app.put("/v1/device/tasks/{key}")
     async def snapshot(key: Identity, request: Request):
         device = hub.authorize(request)

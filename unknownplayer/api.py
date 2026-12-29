@@ -3,6 +3,7 @@
 import asyncio
 import re
 import secrets
+import socket
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
@@ -20,6 +21,7 @@ from .grouping import Groupings
 from .hub import Hub
 from .lan import MARK, Lan
 from .patience import ledger
+from .runner import Membership
 from .schema import (
     DIMENSIONS,
     MAX_PLAYERS,
@@ -144,6 +146,14 @@ class LanChange(Record):
     password: str | None = Field(None, min_length=8, max_length=200)
 
 
+class Join(Record):
+    center: str = Field(max_length=200)
+    code: str = Field(max_length=20)
+    provider: Literal["codex", "claude"]
+    budget_usd: float | None = Field(None, gt=0, le=1000)
+    max_parallel: int = Field(1, ge=1, le=MAX_PLAYERS)
+
+
 class Description(Record):
     project: Identity
     description: str = Field(min_length=2, max_length=400)
@@ -159,6 +169,7 @@ def create_app(
 
     hub = Hub(db, on_final=groupings.after_task)
     lan = Lan(db, hub, lan_port)
+    membership = Membership(root)
 
     async def probe():
         with suppress(Unavailable):
@@ -172,10 +183,12 @@ def create_app(
             groupings.recover()
             jobs = [asyncio.create_task(worker.run()), asyncio.create_task(probe())]
             await lan.restore()
+            membership.start()
         try:
             yield
         finally:
             await lan.close()
+            await membership.stop()
             for task in jobs:
                 task.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)
@@ -194,13 +207,21 @@ def create_app(
     )
 
     api.state.lan = lan
+    api.state.membership = membership
     lan.app = api
 
     @api.middleware("http")
     async def local(request: Request, next_handler):
         if request.method != "GET" and request.headers.get("x-workbench") != "local":
             return JSONResponse({"detail": "仅限本机工作台"}, 403)
-        if request.headers.get("sec-fetch-site") == "cross-site":
+        # A shared workbench's join button opens this page. Nothing else may cross over.
+        opening = (
+            request.method == "GET"
+            and request.url.path == "/"
+            and request.headers.get("sec-fetch-mode") == "navigate"
+            and request.headers.get("sec-fetch-dest") == "document"
+        )
+        if request.headers.get("sec-fetch-site") == "cross-site" and not opening:
             return JSONResponse({"detail": "禁止跨站访问"}, 403)
         if worker.stopping and request.method != "GET":
             return JSONResponse({"detail": "工作台正在重启，请稍后重试"}, 503)
@@ -276,6 +297,7 @@ def create_app(
         # No await between the idle check and closing admission to the worker.
         if (
             worker.running
+            or membership.busy
             or groupings.jobs
             or provider.gate.locked()
             or any(prevents_restart(t) for t in db.tasks())
@@ -293,7 +315,9 @@ def create_app(
     @api.get("/v1/state")
     async def state(request: Request):
         tasks = [public(t) for t in db.tasks()]
+        here = MARK.decode() not in request.headers
         return dict(
+            membership=membership.status() if here else None,
             supports_unlimited_time=True,
             supports_player_policy=True,
             max_parallel=db.parallel_limit(),
@@ -302,7 +326,7 @@ def create_app(
             budget_usd=db.settings()["budget_usd"],
             spent_usd=db.spent(),
             # Pages opened from another computer can't change how this one is reached.
-            local=MARK.decode() not in request.headers,
+            local=here,
             lan=lan.status(),
             devices=hub.devices(),
             projects=db.projects(),
@@ -336,6 +360,27 @@ def create_app(
         elif change.open is False:
             await lan.close(remember=True)
         return lan.status()
+
+    @api.post("/v1/membership/join")
+    async def join(item: Join):
+        if lan.status()["address"] == item.center.rstrip("/"):
+            raise Conflict("这就是本机的工作台，不用加入")
+        await membership.join(
+            item.center.rstrip("/"),
+            item.code,
+            socket.gethostname()[:48] or "未命名设备",
+            ExecutionSettings(
+                provider=item.provider,
+                budget_usd=item.budget_usd,
+                max_parallel=item.max_parallel,
+            ),
+        )
+        return membership.status()
+
+    @api.post("/v1/membership/leave")
+    async def leave():
+        await membership.leave()
+        return membership.status()
 
     @api.post("/v1/devices/code")
     async def device_code():

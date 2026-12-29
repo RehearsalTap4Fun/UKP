@@ -1,6 +1,7 @@
 import { FormEvent, useState } from "react";
-import { LoaderCircle, Plus, Trash2 } from "lucide-react";
-import { api, date, Device, Project, State } from "./types";
+import { Check, LoaderCircle, Plus, Trash2 } from "lucide-react";
+import { Dialog } from "./common";
+import { api, date, Device, State } from "./types";
 
 export function Login({ done }: { done: () => Promise<void> }) {
   const [busy, load] = useState(false);
@@ -44,18 +45,7 @@ export function Login({ done }: { done: () => Promise<void> }) {
   );
 }
 
-const local = (url: string) => {
-  try {
-    const host = new URL(url).hostname;
-    return host === "localhost" || host === "[::1]" || host.startsWith("127.");
-  } catch {
-    return false;
-  }
-};
-
-function describe(d: Device) {
-  if (!d.online)
-    return d.last_seen ? "上次连接 " + date(d.last_seen) : "尚未连接";
+function usage(d: Partial<Device>) {
   const money =
     d.provider === "claude"
       ? ` · 已用约 $${(d.spent_usd ?? 0).toFixed(2)}` +
@@ -69,25 +59,137 @@ function describe(d: Device) {
   );
 }
 
-export function DeviceSettings({
+const describe = (d: Device) =>
+  d.online
+    ? usage(d)
+    : d.last_seen
+      ? "上次连接 " + date(d.last_seen)
+      : "尚未连接";
+
+/** The workbench installed on whichever computer this page is open on. */
+const OWN = "http://127.0.0.1:18737/";
+
+export type Invitation = { center: string; code: string };
+export function invitation(): Invitation | undefined {
+  const [name, query] = location.hash.slice(1).split("?");
+  if (name !== "join" || !query) return;
+  // The code works once. Keep it out of the address bar and history.
+  history.replaceState(null, "", "#settings");
+  const data = new URLSearchParams(query);
+  const center = data.get("center") ?? "";
+  return /^https?:\/\//.test(center)
+    ? { center, code: data.get("code") ?? "" }
+    : undefined;
+}
+
+export function JoinDialog({
   s,
-  project,
+  invite,
+  close,
   refresh,
 }: {
   s: State;
-  project: Project;
+  invite: Invitation;
+  close: () => void;
+  refresh: () => Promise<void>;
+}) {
+  const [busy, load] = useState(false);
+  const [error, notify] = useState("");
+  const [provider, choose] = useState(s.provider ?? "codex");
+  const [budget, limit] = useState("5");
+  const joined = s.membership?.joined;
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    load(true);
+    notify("");
+    try {
+      await api("membership/join", {
+        ...invite,
+        provider,
+        budget_usd: provider === "claude" && budget ? Number(budget) : null,
+      });
+      await refresh();
+      close();
+    } catch (error) {
+      notify((error as Error).message);
+    } finally {
+      load(false);
+    }
+  }
+  return (
+    <Dialog title="加入公共工作台" close={close}>
+      <form onSubmit={submit}>
+        <div className="fields">
+          <p>
+            让这台电脑执行 <b>{invite.center}</b>{" "}
+            派来的体验任务。只加入你认识的工作台。
+          </p>
+          <label>
+            使用的模型
+            <select
+              value={provider}
+              onChange={(e) => choose(e.target.value as "codex" | "claude")}
+            >
+              <option value="codex">Codex</option>
+              <option value="claude">Claude</option>
+            </select>
+            <small>使用这台电脑的登录，消耗它的额度。</small>
+          </label>
+          {provider === "claude" && (
+            <label>
+              花费上限（美元，留空为不限）
+              <input
+                type="number"
+                min="0.1"
+                step="0.1"
+                value={budget}
+                onChange={(e) => limit(e.target.value)}
+              />
+            </label>
+          )}
+          <small>
+            加入后保持这台电脑的工作台开着即可，重启后会自动连接。体验记录和截图会传到公共工作台。
+          </small>
+          {joined && (
+            <p className="danger">
+              这台电脑已加入 {s.membership?.center}，请先在项目设置里退出。
+            </p>
+          )}
+          <p className="danger" role="alert" hidden={!error}>
+            {error}
+          </p>
+        </div>
+        <footer>
+          <button type="button" className="outline" onClick={close}>
+            取消
+          </button>
+          <button className="primary" disabled={busy || joined}>
+            {busy ? <LoaderCircle className="spin" /> : <Check />}
+            确认加入
+          </button>
+        </footer>
+      </form>
+    </Dialog>
+  );
+}
+
+export function DeviceSettings({
+  s,
+  refresh,
+}: {
+  s: State;
   refresh: () => Promise<void>;
 }) {
   const [busy, load] = useState(false);
   const [result, notify] = useState("");
   const [password, type] = useState("");
-  const [code, show] = useState<{ code: string; expires: number }>();
+  const [waiting, show] = useState(false);
   const [known, remember] = useState<string[]>([]);
   if (!s.lan) return null;
   const { lan } = s;
   const devices = s.devices ?? [];
   const here = s.local !== false;
-  const joined = devices.find((d) => code && !known.includes(d.id));
+  const joined = devices.find((d) => waiting && !known.includes(d.id));
 
   async function send<T>(route: string, change: object, message = "") {
     load(true);
@@ -103,20 +205,20 @@ export function DeviceSettings({
       load(false);
     }
   }
-  async function add() {
-    const before = devices.map((d) => d.id);
-    const answer = await send<{ code: string; expires: number }>(
-      "devices/code",
-      {},
-    );
-    remember(before);
-    show(answer);
+  async function join() {
+    remember(devices.map((d) => d.id));
+    // Opened before waiting, or the browser would treat it as a pop-up.
+    const tab = window.open("", "_blank");
+    const answer = await send<{ code: string }>("devices/code", {});
+    if (!answer) return tab?.close();
+    const query = new URLSearchParams({
+      center: location.origin,
+      code: answer.code,
+    });
+    show(true);
+    (tab ?? window).location.href = OWN + "#join?" + query;
   }
-  const command =
-    `-m unknownplayer.runner --center ${lan.address ?? "<工作台地址>"} --pair ${code?.code}` +
-    (local(project.url)
-      ? ` --game ${project.id} <游戏在这台设备上的地址> "${project.version}"`
-      : "");
+  const seat = s.membership;
   return (
     <section className="card pad parallel-settings">
       <header>
@@ -141,7 +243,7 @@ export function DeviceSettings({
             <small role="status">{result || lan.error}</small>
           </div>
           <small>
-            开启后，其他设备可以配对并执行任务，也可以凭口令用浏览器打开工作台。传输未加密，只在信任的网络中使用。
+            开启后，其他电脑可以凭口令用浏览器打开工作台，也可以加入进来执行任务。传输未加密，只在信任的网络中使用。
           </small>
           <form
             className="row"
@@ -174,9 +276,7 @@ export function DeviceSettings({
             </button>
           </form>
           {lan.open && !lan.password && (
-            <small>
-              还没有口令，其他电脑的浏览器暂时进不来。设备配对不受影响。
-            </small>
+            <small>还没有口令，其他电脑暂时进不来。</small>
           )}
         </>
       )}
@@ -210,38 +310,55 @@ export function DeviceSettings({
           </button>
         </div>
       ))}
-      {lan.open && (
-        <div className="row">
-          <button className="primary" disabled={busy} onClick={add}>
-            <Plus />
-            添加设备
-          </button>
-        </div>
+      {here && lan.open && lan.password && (
+        <small>
+          添加设备：在另一台电脑的浏览器打开 {lan.address}
+          ，输入口令，再到这个位置点「让这台电脑加入」。
+        </small>
       )}
-      {code &&
-        (joined ? (
-          <p role="status">{joined.name}已接入。</p>
-        ) : (
-          <div className="pairing">
-            <p>
-              配对码 <b>{code.code}</b>，{date(code.expires)}{" "}
-              前有效，只能用一次。
-            </p>
-            <p>
-              在另一台电脑拉取相同版本的代码并安装后，到项目目录运行下面的命令，保持窗口打开：
-            </p>
-            <small>Windows</small>
-            <code>{".venv\\Scripts\\python " + command}</code>
-            <small>Mac</small>
-            <code>{".venv/bin/python " + command}</code>
-            <small>
-              末尾加 --provider claude 或 --provider codex 选择模型，加 --budget
-              5 设置 Claude 花费上限，加 --parallel 2 允许两人同时体验。
-              {local(project.url) &&
-                "当前游戏地址只有工作台这台电脑能打开，请把命令里的游戏地址换成那台设备能打开的。"}
+      {!here && (
+        <>
+          <div className="row">
+            <button className="primary" disabled={busy} onClick={join}>
+              <Plus />
+              让这台电脑加入
+            </button>
+            <small role="status">
+              {joined
+                ? joined.name + "已加入。"
+                : waiting && "请在新打开的页面确认加入。"}
             </small>
           </div>
-        ))}
+          <small>
+            会打开这台电脑自己的工作台来确认。如果新页面打不开，请先更新并启动这台电脑上的
+            UnknownPlayer（Windows 双击 Start.cmd），再点一次。
+          </small>
+        </>
+      )}
+      {here && seat && (seat.joined || seat.error) && (
+        <div className="personrow device">
+          <i className={"dot " + (seat.connected ? "running" : "blocked")} />
+          <div>
+            <b>本机已加入</b>
+            <small>{seat.connected ? "已连接" : "未连接"}</small>
+          </div>
+          <p>
+            {seat.center} · {seat.error || usage(seat)}
+          </p>
+          {seat.joined && (
+            <button
+              className="outline small"
+              disabled={busy}
+              onClick={() => {
+                if (confirm("退出这个工作台？正在为它执行的任务会取消。"))
+                  send("membership/leave", {});
+              }}
+            >
+              退出
+            </button>
+          )}
+        </div>
+      )}
     </section>
   );
 }

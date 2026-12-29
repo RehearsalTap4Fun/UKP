@@ -52,7 +52,7 @@ import {
 } from "./forms";
 import { Session } from "./session";
 import { Reports } from "./reports";
-import { DeviceSettings, Login } from "./devices";
+import { DeviceSettings, invitation, JoinDialog, Login } from "./devices";
 import "./style.css";
 
 const nav = [
@@ -64,6 +64,7 @@ const nav = [
 ] as const;
 const views = ["studio", "plans", "players", "reports", "settings"];
 function App() {
+  const [invite, join] = useState(invitation);
   const [s, store] = useState<State>();
   const [project, choose] = useState(
       localStorage.getItem("project") || "pilot",
@@ -576,7 +577,7 @@ function App() {
             <>
               <ProviderSettings s={s} refresh={refresh} />
               <ParallelSettings s={s} refresh={refresh} />
-              <DeviceSettings s={s} project={p} refresh={refresh} />
+              <DeviceSettings s={s} refresh={refresh} />
               <section className="card pad">
                 <header>
                   <h2>游戏项目</h2>
@@ -662,6 +663,14 @@ function App() {
           )}
         </main>
       </div>
+      {invite && s.local !== false && (
+        <JoinDialog
+          s={s}
+          invite={invite}
+          close={() => join(undefined)}
+          refresh={refresh}
+        />
+      )}
       {dialog === "plan" && (
         <CreatePlan
           s={{ ...s, players }}

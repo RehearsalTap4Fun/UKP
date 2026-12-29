@@ -2121,16 +2121,3 @@ dd {
 .device .dot {
   flex: none;
 }
-.pairing {
-  display: grid;
-  gap: 8px;
-  margin-top: 12px;
-}
-.pairing code {
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: #f3f4f9;
-  font-size: 13px;
-  overflow-wrap: anywhere;
-  user-select: all;
-}

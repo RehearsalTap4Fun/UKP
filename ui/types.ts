@@ -253,7 +253,15 @@ export type Lan = {
   address: string | null;
   password: boolean;
 };
+/** This computer's own seat in someone else's shared workbench. */
+export type Membership = {
+  joined: boolean;
+  error: string;
+  center?: string;
+  connected?: boolean | null;
+} & Partial<Device>;
 export type State = {
+  membership?: Membership | null;
   local?: boolean;
   lan?: Lan;
   devices?: Device[];

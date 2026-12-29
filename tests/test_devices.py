@@ -13,7 +13,7 @@ from test_runtime import Fake, action, page_server
 
 from unknownplayer.api import create_app
 from unknownplayer.hub import CODE_TRIES, PROTOCOL, Hub, create_hub_app
-from unknownplayer.runner import Link, Refused, Runner
+from unknownplayer.runner import Link, Membership, Refused, Runner
 from unknownplayer.schema import ExecutionSettings, Plan, Project
 from unknownplayer.store import Conflict, Store
 from unknownplayer.worker import Worker
@@ -435,3 +435,90 @@ def test_busy_network_port_leaves_the_workbench_running(tmp_path):
             answer = here.post("/v1/lan", json={"open": True}, headers=HERE)
             assert answer.status_code == 409 and "占用" in answer.json()["detail"]
             assert here.get("/v1/state").json()["lan"]["open"] is False
+
+
+def test_joining_from_the_page_connects_and_leaving_undoes_it(tmp_path):
+    async def until(check):
+        for _ in range(200):
+            if check():
+                return
+            await asyncio.sleep(0.05)
+        raise AssertionError("timed out")
+
+    def make(db, link, games):
+        run = Runner(db, link, games, Worker(db, Fake()))
+        # Never ask the real CLI whether this computer is signed in.
+        run.model.check = signed_in(run.model)
+        return run
+
+    def signed_in(model):
+        async def check(provider=None):
+            model.statuses["claude"] = "订阅已连接"
+
+        return check
+
+    async def case(url, db, hub, publish):
+        settings = ExecutionSettings(provider="claude", max_parallel=1)
+        seat = Membership(tmp_path / "own", make)
+        assert seat.status() == {"joined": False, "error": ""}
+        with pytest.raises(Conflict):
+            await seat.join(url, "WRONG", "PC", settings)
+        with pytest.raises(Conflict):
+            await seat.join("nonsense", "WRONG", "PC", settings)
+        await seat.join(url, hub.new_code()["code"], "PC", settings)
+        await until(lambda: seat.status().get("connected"))
+        assert hub.devices()[0]["name"] == "PC" and hub.devices()[0]["online"]
+        assert "token" not in json.dumps(seat.status())
+        with pytest.raises(Conflict):
+            await seat.join(url, hub.new_code()["code"], "PC", settings)
+        # Restarting the workbench reconnects without asking again.
+        await seat.stop()
+        saved = seat.root / "runner.json"
+        games = {"pilot": {"url": "http://127.0.0.1:9/", "version": "1"}}
+        saved.write_text(json.dumps({**json.loads(saved.read_text()), "games": games}))
+        seat = Membership(tmp_path / "own", make)
+        seat.start()
+        await until(lambda: seat.status().get("connected"))
+        key = hub.devices()[0]["id"]
+        t = publish(key)[0]["id"]
+        await until(lambda: db.get(t).get("runner") == key)
+        await seat.leave()
+        assert not seat.status()["joined"] and hub.devices() == []
+        assert db.get(t)["state"] == "cancelled"
+        # Removed over there: this side says so instead of retrying forever.
+        await seat.join(url, hub.new_code()["code"], "PC", settings)
+        await until(lambda: seat.status().get("connected"))
+        hub.remove(hub.devices()[0]["id"])
+        await until(lambda: seat.error)
+        assert not seat.status()["connected"]
+        await seat.leave()
+        assert not seat.status()["joined"]
+
+    db, hub, publish = published(tmp_path)
+    with served(hub) as url:
+        asyncio.run(case(url, db, hub, publish))
+
+
+def test_only_this_computer_can_join_or_leave(tmp_path):
+    item = dict(center="http://127.0.0.1:9", code="X", provider="claude")
+    with opened(tmp_path) as (here, away, lan):
+        change = {"open": True, "password": "correct horse"}
+        here.post("/v1/lan", json=change, headers=HERE)
+        cookie = away("POST", "/v1/login", change)[2].split(";")[0]
+        for path in ("join", "leave"):
+            assert away("POST", "/v1/membership/" + path, item, cookie)[0] == 403
+        state = json.loads(away("GET", "/v1/state", cookie=cookie)[1])
+        assert state["membership"] is None
+        cross = {"Sec-Fetch-Site": "cross-site"}
+        assert here.post("/v1/membership/join", json=item).status_code == 403
+        refused = here.post(
+            "/v1/membership/join", json=item, headers={**HERE, **cross}
+        )
+        assert refused.status_code == 403
+        # A link may open the page itself, but not read data or be embedded.
+        visit = {**cross, "Sec-Fetch-Mode": "navigate"}
+        document = {**visit, "Sec-Fetch-Dest": "document"}
+        assert here.get("/", headers=document).status_code != 403
+        assert here.get("/v1/state", headers=document).status_code == 403
+        frame = {**visit, "Sec-Fetch-Dest": "iframe"}
+        assert here.get("/", headers=frame).status_code == 403

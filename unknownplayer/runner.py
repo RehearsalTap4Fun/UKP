@@ -40,7 +40,7 @@ class Link:
     def __init__(self, center, token=""):
         parts = urlsplit(center)
         if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise SystemExit("工作台地址应类似 http://192.0.2.10:18738")
+            raise ValueError("工作台地址应类似 http://192.0.2.10:18738")
         self.parts, self.token = parts, token
 
     def call(self, method, path, data):
@@ -72,6 +72,7 @@ class Runner:
         self.games = games or {}
         self.model = Subscription(db)
         self.worker = worker or Worker(db, self.model)
+        self.connected = None
 
     def note(self, key):
         """What the workbench already has of one task. Kept across restarts."""
@@ -206,17 +207,17 @@ class Runner:
         )
 
     async def keep_synced(self):
-        wait, connected = SYNC_SECONDS, None
+        wait = SYNC_SECONDS
         while True:
             try:
                 await self.sync()
-                if not connected:
+                if not self.connected:
                     print("已连接工作台，等待任务。")
-                wait, connected = SYNC_SECONDS, True
+                wait, self.connected = SYNC_SECONDS, True
             except OSError:
-                if connected is not False:
+                if self.connected is not False:
                     print("连不上工作台，已开始的任务会继续，恢复后补传。")
-                wait, connected = min(RETRY_SECONDS, wait * 2), False
+                wait, self.connected = min(RETRY_SECONDS, wait * 2), False
             await asyncio.sleep(wait)
 
     async def keep_signed_in(self):
@@ -252,6 +253,115 @@ def save_private(path, data):
     temp.replace(path)
 
 
+def read_config(root):
+    path = root / "runner.json"
+    return json.loads(path.read_text(encoding="utf8")) if path.is_file() else {}
+
+
+def pair(center, code, name):
+    answer = Link(center).call(
+        "POST", "pair", dict(protocol=PROTOCOL, code=code, name=name)
+    )
+    return dict(center=center, id=answer["id"], token=answer["token"])
+
+
+class Membership:
+    """This workbench's own seat in a shared one, joined and left from its page."""
+
+    def __init__(self, root, make=Runner):
+        self.root = Path(root) / "runner"
+        self.make = make
+        self.runner = self.job = self.lock = None
+        self.error = ""
+
+    @property
+    def busy(self):
+        return bool(self.runner and self.runner.worker.running)
+
+    def status(self):
+        saved = read_config(self.root)
+        if not saved.get("token"):
+            return dict(joined=False, error=self.error)
+        row = dict(joined=True, center=saved["center"], error=self.error)
+        if self.runner:
+            row.update(self.runner.request()["status"], connected=self.runner.connected)
+        return row
+
+    def start(self):
+        saved = read_config(self.root)
+        if self.job or not saved.get("token"):
+            return
+        self.lock = (self.root / "server.lock").open("a+b")
+        if not try_lock(self.lock):
+            self.lock.close()
+            self.lock = None
+            self.error = "本机另有执行端窗口在运行，请先关闭它"
+            return
+        self.error = ""
+        self.runner = self.make(
+            Store(self.root),
+            Link(saved["center"], saved["token"]),
+            saved.get("games", {}),
+        )
+        self.job = asyncio.create_task(self.play(self.runner))
+
+    async def play(self, runner):
+        try:
+            await runner.run()
+        except Refused as exc:
+            self.error = str(exc)
+        except Exception:
+            log.exception("执行端停止")
+            self.error = "执行端异常停止，请重启工作台"
+        finally:
+            runner.connected = False
+
+    async def stop(self):
+        if self.job:
+            self.job.cancel()
+            await asyncio.gather(self.job, return_exceptions=True)
+            self.runner.db.db.close()
+            self.lock.close()
+        self.runner = self.job = self.lock = None
+
+    async def join(self, center, code, name, settings):
+        if read_config(self.root).get("token"):
+            raise Conflict("本机已加入一个工作台，请先退出")
+        self.root.mkdir(parents=True, exist_ok=True)
+        try:
+            saved = await asyncio.to_thread(pair, center, code, name)
+        except Refused as exc:
+            raise Conflict(str(exc))
+        except ValueError as exc:
+            raise Conflict(str(exc))
+        except OSError:
+            raise Conflict("连不上这个工作台，请确认两台电脑在同一网络")
+        db = Store(self.root)
+        db.set_settings(settings)
+        db.db.close()
+        save_private(self.root / "runner.json", saved)
+        self.start()
+
+    async def leave(self):
+        saved = read_config(self.root)
+        if not saved:
+            return
+        await self.stop()
+        # Its unfinished tasks belong to that workbench, never to the next one.
+        db = Store(self.root)
+        db.recover()
+        for t in db.tasks():
+            with suppress(Conflict):
+                db.control(t["id"], "cancel")
+        db.db.close()
+        (self.root / "runner.json").unlink(missing_ok=True)
+        self.error = ""
+        # Away or already removed there: leaving still works on this side.
+        with suppress(Refused, OSError):
+            link = Link(saved["center"], saved["token"])
+            await asyncio.to_thread(link.call, "POST", "leave", {})
+
+
 def options():
     p = argparse.ArgumentParser(
         prog="python -m unknownplayer.runner", description="在本机执行公共工作台的任务"
@@ -273,20 +383,14 @@ def options():
 
 
 def configure(root, args):
-    path = root / "runner.json"
-    saved = json.loads(path.read_text(encoding="utf8")) if path.is_file() else {}
+    saved = read_config(root)
     if args.pair:
         if not args.center:
             raise SystemExit("配对时请用 --center 填写工作台地址")
         try:
-            answer = Link(args.center).call(
-                "POST",
-                "pair",
-                dict(protocol=PROTOCOL, code=args.pair, name=args.name),
-            )
-        except (Refused, OSError) as exc:
+            saved.update(pair(args.center, args.pair, args.name))
+        except (Refused, OSError, ValueError) as exc:
             raise SystemExit(f"配对未成功：{exc}")
-        saved.update(center=args.center, id=answer["id"], token=answer["token"])
     elif args.center and saved:
         saved["center"] = args.center
     if not saved.get("token"):
@@ -295,7 +399,7 @@ def configure(root, args):
         if urlsplit(url).scheme not in ("http", "https"):
             raise SystemExit("游戏地址应以 http:// 或 https:// 开头")
         saved.setdefault("games", {})[key] = dict(url=url, version=version)
-    save_private(path, saved)
+    save_private(root / "runner.json", saved)
     return saved
 
 
@@ -309,7 +413,7 @@ def main():
     root.mkdir(parents=True, exist_ok=True)
     with (root / "server.lock").open("a+b") as lock:
         if not try_lock(lock):
-            raise SystemExit("本机的执行端已在运行")
+            raise SystemExit("本机的执行端已在运行，可能是工作台已加入")
         saved = configure(root, args)
         db = Store(root)
         changes = dict(
@@ -332,6 +436,8 @@ def main():
             asyncio.run(runner.run())
         except Refused as exc:
             raise SystemExit(f"已停止：{exc}")
+        except ValueError as exc:
+            raise SystemExit(str(exc))
         finally:
             db.db.close()
 
