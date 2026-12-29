@@ -161,6 +161,87 @@ export function ParallelSettings({
   );
 }
 
+export function ProviderSettings({
+  s,
+  refresh,
+}: {
+  s: State;
+  refresh: () => Promise<void>;
+}) {
+  const [saving, setSaving] = useState(false);
+  const [result, setResult] = useState("");
+  const [limit, setLimit] = useState<string>();
+  if (!s.provider) return null;
+  async function save(change: object) {
+    setSaving(true);
+    setResult("");
+    try {
+      await api("settings", change);
+      await refresh();
+      setLimit(undefined);
+      setResult("已保存");
+    } catch (error) {
+      setResult((error as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+  const shown = limit ?? (s.budget_usd ? String(s.budget_usd) : "");
+  return (
+    <section className="card pad parallel-settings">
+      <header>
+        <h2>本机模型来源</h2>
+        <small>
+          {s.subscription} · {s.model}
+        </small>
+      </header>
+      <div className="row">
+        <label htmlFor="provider">扮演玩家和写报告的模型</label>
+        <select
+          id="provider"
+          value={s.provider}
+          disabled={saving}
+          onChange={(e) => save({ provider: e.target.value })}
+        >
+          <option value="codex">Codex</option>
+          <option value="claude">Claude</option>
+        </select>
+        <small role="status">{result}</small>
+      </div>
+      <small>
+        游戏画面会发给所选的服务商。只影响之后发布的计划，已发布的任务沿用当时的模型。
+      </small>
+      {s.provider === "claude" && (
+        <>
+          <div className="row">
+            <label htmlFor="budget">花费上限（美元，留空为不限）</label>
+            <input
+              id="budget"
+              type="number"
+              min="0.1"
+              step="0.1"
+              value={shown}
+              disabled={saving}
+              onChange={(e) => setLimit(e.target.value)}
+            />
+            <button
+              className="primary"
+              disabled={saving || limit === undefined}
+              onClick={() => save({ budget_usd: limit ? Number(limit) : null })}
+            >
+              保存并重新计数
+            </button>
+          </div>
+          <small>
+            已用约 ${(s.spent_usd ?? 0).toFixed(2)}。金额由 Claude Code
+            按接口价折算，用来控制订阅额度，不是账单。达到上限后任务暂停等待，多人并行时可能略微超出。
+          </small>
+        </>
+      )}
+    </section>
+  );
+}
+
 export function CreatePlan({
   s,
   project,

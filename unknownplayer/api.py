@@ -275,6 +275,9 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None):
             supports_player_policy=True,
             max_parallel=db.parallel_limit(),
             parallel_ceiling=MAX_PLAYERS,
+            provider=db.settings()["provider"],
+            budget_usd=db.settings()["budget_usd"],
+            spent_usd=db.spent(),
             projects=db.projects(),
             players=db.all("player"),
             audits={p["id"]: db.recent_audit(p["id"]) for p in db.projects()},
@@ -291,7 +294,11 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None):
 
     @api.post("/v1/settings")
     async def save_settings(settings: ExecutionSettings):
-        return db.set_parallel_limit(settings.max_parallel)
+        saved = db.set_settings(settings)
+        if "provider" in settings.model_fields_set:
+            with suppress(Unavailable):
+                await provider.check()
+        return saved
 
     @api.post("/v1/subscription")
     async def check():

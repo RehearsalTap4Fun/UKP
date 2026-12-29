@@ -385,7 +385,7 @@ function GroupingStatus({
   return (
     <div className="grouping-action">
       <small role="status">
-        {error || info.message || "仅使用已核实的发现文本，调用一次 Codex"}
+        {error || info.message || "仅使用已核实的发现文本，调用一次订阅模型"}
       </small>
       <button className="outline" onClick={submit}>
         <Layers />

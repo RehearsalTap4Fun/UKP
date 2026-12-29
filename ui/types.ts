@@ -221,6 +221,9 @@ export type State = {
   supports_unlimited_time?: boolean;
   max_parallel?: number;
   parallel_ceiling?: number;
+  provider?: "codex" | "claude";
+  budget_usd?: number | null;
+  spent_usd?: number;
   audits?: Record<
     string,
     {
@@ -243,6 +246,8 @@ export type State = {
   dimensions: string[];
   comparisons: Record<string, Compare>;
 };
+export const providerName = (s: State) =>
+  s.provider === "claude" ? "Claude" : "Codex";
 export const activity = (tasks: Task[]) => {
   const running = tasks.filter((t) => t.state === "running").length;
   const queued = tasks.filter((t) => t.state === "queued").length;

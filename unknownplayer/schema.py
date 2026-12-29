@@ -165,7 +165,17 @@ MAX_PLAYERS = 24
 
 
 class ExecutionSettings(Record):
-    max_parallel: int = Field(strict=True, ge=1, le=MAX_PLAYERS)
+    max_parallel: int = Field(5, strict=True, ge=1, le=MAX_PLAYERS)
+    # Which signed-in CLI this computer uses. A task keeps the one it was published with.
+    provider: Literal["codex", "claude"] = "codex"
+    # Claude only, in the CLI's own API-price estimate. None means no limit.
+    budget_usd: float | None = Field(None, gt=0, le=1000)
+
+    @model_validator(mode="after")
+    def check(self):
+        if not self.model_fields_set:
+            raise ValueError("没有要保存的设置")
+        return self
 
 
 class Plan(Record):

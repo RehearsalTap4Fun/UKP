@@ -34,11 +34,18 @@ import {
   date,
   limitText,
   policyName,
+  providerName,
   stepProgress,
   timeProgress,
 } from "./types";
 import { Avatar, Badge, Controls, Dialog, Empty } from "./common";
-import { CreatePlan, EditPlayer, EditProject, ParallelSettings } from "./forms";
+import {
+  CreatePlan,
+  EditPlayer,
+  EditProject,
+  ParallelSettings,
+  ProviderSettings,
+} from "./forms";
 import { Session } from "./session";
 import { Reports } from "./reports";
 import "./style.css";
@@ -277,7 +284,7 @@ function App() {
               <Sparkles />
             </span>
             <div>
-              <b>Codex 订阅</b>
+              <b>{providerName(s)} 订阅</b>
               <small>{s.subscription}</small>
             </div>
             <ChevronRight />
@@ -537,6 +544,7 @@ function App() {
             ))}
           {view === 4 && (
             <>
+              <ProviderSettings s={s} refresh={refresh} />
               <ParallelSettings s={s} refresh={refresh} />
               <section className="card pad">
                 <header>
@@ -667,11 +675,14 @@ function App() {
       {dialog === "account" && (
         <Dialog title="订阅连接" close={close}>
           <div className="fields">
-            <h3>{s.subscription}　·　ChatGPT</h3>
+            <h3>
+              {s.subscription}　·　{providerName(s)}
+            </h3>
             <p>
-              使用当前电脑的 Codex CLI
-              登录。订阅余额未知时以请求结果为准。授权失效请重新使用 ChatGPT
-              登录，额度恢复后只会自动继续因额度暂停的任务。
+              {s.provider === "claude"
+                ? "使用当前电脑的 Claude Code 登录，只接受 claude.ai 订阅账号。授权失效请在终端运行 claude auth login。"
+                : "使用当前电脑的 Codex CLI 登录。授权失效请重新使用 ChatGPT 登录。"}
+              订阅余额未知时以请求结果为准，额度恢复后只会自动继续因额度暂停的任务。可在“项目设置”更换模型来源。
             </p>
             <button
               className="outline"

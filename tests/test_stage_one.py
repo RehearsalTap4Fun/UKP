@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,6 +17,29 @@ from unknownplayer.worker import Worker
 
 def plan(**options):
     return Plan(project="pilot", players=TEMPLATES[:1], title="试点", **options)
+
+
+def test_blank_codex_model_never_copies_the_next_diagnostic(tmp_path, monkeypatch):
+    db = Store(tmp_path)
+    db.publish(plan(), "test")
+    task = db.claim("one")
+    task["call_model"] = "previous"
+
+    async def cli(cmd, folder, input_data=b"", **kwargs):
+        if "status" in cmd:
+            return 0, "Logged in using ChatGPT"
+        (Path(folder) / "answer.json").write_text("{}")
+        return 0, "model:  \r\nunrelated diagnostic"
+
+    monkeypatch.setattr("unknownplayer.gateway.executable", lambda: "codex")
+    monkeypatch.setattr("unknownplayer.gateway.execute", cli)
+    asyncio.run(
+        Subscription(db).infer(
+            "x", {}, project=task["build"], kind="decision", task=task
+        )
+    )
+    assert task["call_model"] is None
+    assert db.recent_audit("pilot")[0]["model"] is None
 
 
 def test_policy_default_and_classic_are_frozen_in_each_plan(tmp_path):
