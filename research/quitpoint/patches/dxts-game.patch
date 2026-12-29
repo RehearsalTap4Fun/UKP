@@ -1,0 +1,340 @@
+diff --git a/packages/core/src/brief.ts b/packages/core/src/brief.ts
+index 701e18f..0fb2c6c 100644
+--- a/packages/core/src/brief.ts
++++ b/packages/core/src/brief.ts
+@@ -38,7 +38,7 @@ export const TurnSchema = z.object({
+ });
+ export type Turn = z.infer<typeof TurnSchema>;
+ 
+-export function personaBrief(ability: AbilityProfile, archetype: Archetype, goal: string, mode: 'first_click' | 'run', necessity?: Necessity): string {
++export function personaBrief(ability: AbilityProfile, archetype: Archetype, goal: string, mode: 'first_click' | 'run', necessity?: Necessity, game = false): string {
+   const habits = [...archetype.knowledge.habits, ...(ability.habits ?? [])].map((h) => `- ${h.text}`);
+   const lines = [
+     `About you: ${ability.voice} ${archetype.context}`,
+@@ -66,6 +66,10 @@ export function personaBrief(ability: AbilityProfile, archetype: Archetype, goal
+   } else if (ability.senses.input === 'keyboard') {
+     lines.push('You use the keyboard, not a mouse: focus a mark to tab to it, press a key (Tab, Shift+Tab, Enter, Space, Escape or an arrow), and click to activate the mark that has focus. You can tell where focus is only by the outline the page draws round it; the Focus line says what you see.');
+   }
++  if (game) {
++    lines.push('This is a game, played for fun. Nobody needs you to finish it: stop with give_up when you would really put it down, and say in action.text which it is: "annoyed", "bored", or "enough for today" (you liked it and would come back), then why.');
++    lines.push('With each observation comes a picture of what you see: sharp where your eyes were, blurred where they weren\'t. The red numbered dots are the test\'s marks, not part of the game. "…" and blur only mean you haven\'t looked there yet: the game itself shows the whole text, so don\'t blame it for that. To read something, look at it.');
++  }
+   lines.push(mode === 'first_click'
+     ? 'This is a first-click test on this one screen. You can look more closely before you choose: use the look action with a mark number, or with a part of the page such as "left" or "top right" in action.text. Looking takes time. When you are ready, click the one thing you would click first to get what you want, or give_up if nothing looks right. Only look, click and give_up count in this test.'
+     : 'Answer each observation with one turn. The test ends when you say done, give up, or run out of patience.');
+diff --git a/packages/core/src/patience.ts b/packages/core/src/patience.ts
+index a2b6b08..eb1ae11 100644
+--- a/packages/core/src/patience.ts
++++ b/packages/core/src/patience.ts
+@@ -53,6 +53,15 @@ export class Patience {
+     return 1;
+   }
+ 
++  // quitpoint: a reward or progress gives several points back, up to the maximum.
++  gain(points: number, detail: string, at: number): number {
++    if (this.current <= 0) return 0;
++    const p = Math.min(points, this.config.max - this.current);
++    if (p > 0) this.current += p;
++    this.log.push({ event: 'recovery', points: p > 0 ? -p : 0, detail, at: Number(at.toFixed(3)), left: this.current });
++    return p;
++  }
++
+   waitDamage(points: number, detail: string, at: number): number {
+     return this.hit('wait', Math.ceil(points * (this.config.waitMultiplier ?? 1)), detail, at);
+   }
+diff --git a/packages/core/src/types.ts b/packages/core/src/types.ts
+index b7691b1..da3c4ac 100644
+--- a/packages/core/src/types.ts
++++ b/packages/core/src/types.ts
+@@ -110,10 +110,20 @@ export interface Task {
+   unsupported?: true;               // init found no way to check it: a finding, never run
+   openEnded?: true;                 // a creative app has no "done" moment: a run that reaches its
+                                     // check succeeded, whether or not the persona then stopped
++  game?: GameOptions;               // quitpoint: the thing under test is a game, not an errand
+   endAtSuccess?: true;              // success when its check passes: what follows is out of the test's
+                                     // scope
+ }
+ 
++// quitpoint. The points are assumptions, not measurements: to be fitted to real players.
++export interface GameOptions {
++  settleMs?: number;                // real ms left after an action before the look, for gaps between tutorial steps
++  busy?: string;                    // JS expression: true while the game plays by itself; `wait` watches until it stops
++  watchCapSec?: number;             // longest a single `wait` watches, 10 by default
++  rewards?: { selector: string; label: string; points: number }[];   // appears: a treat, never an interruption
++  progress?: { expression: string; label: string; points: number }[]; // a number that went up
++}
++
+ // Any reasonable way of doing the step should pass it, not only the builder's.
+ export interface Checkpoint { id: string; label: string; check: SuccessCheck }
+ 
+diff --git a/packages/homunculus/src/director/persona-run.ts b/packages/homunculus/src/director/persona-run.ts
+index 633b0ac..360b8f5 100644
+--- a/packages/homunculus/src/director/persona-run.ts
++++ b/packages/homunculus/src/director/persona-run.ts
+@@ -651,6 +651,8 @@ export class PersonaRun {
+             .map((a) => a.finished.catch(() => {})))).catch(() => {}),
+           new Promise((r) => setTimeout(r, 1500)),
+         ]);
++        // quitpoint: a tutorial's half-second gap between steps isn't what a player sees when they look
++        if (this.spec.task.game && !this.frozen) await this.page.waitForTimeout(this.spec.task.game.settleMs ?? 0);
+         const e = await extractPage(this.page, this.srMode ? 'ear' : 'sight', this.phone);
+         // Under the keyboard nothing shows: on a phone the extraction's viewport is the visual viewport, which the
+         // keyboard shrinks to end at its top edge (phone-keyboard.ts).
+@@ -695,6 +697,33 @@ export class PersonaRun {
+ 
+   // A dialog counts as its own page.
+   private dialog: string | null = null;
++  // quitpoint: the game's own state, asked in the page. Progress and treats give Patience back.
++  private async gameBusy(): Promise<boolean> {
++    const x = this.spec.task.game?.busy;
++    return !!x && !!await this.page.evaluate(x).catch(() => false);
++  }
++  private readonly progressSeen = new Map<string, number>();
++  private readonly treatsUp = new Set<string>();
++  private async gameGains(first = false): Promise<boolean> {
++    const g = this.spec.task.game;
++    if (!g) return false;
++    let treat = false;
++    for (const p of g.progress ?? []) {
++      const now = Number(await this.page.evaluate(p.expression).catch(() => NaN));
++      if (Number.isNaN(now)) continue;
++      const was = this.progressSeen.get(p.label);
++      this.progressSeen.set(p.label, now);
++      if (!first && was !== undefined && now > was) { this.patience.gain(p.points, `${p.label}: ${was} → ${now}`, this.clock.seconds); treat = true; }
++    }
++    for (const r of g.rewards ?? []) {
++      const up = await this.page.locator(r.selector).first().isVisible().catch(() => false);
++      if (up && !this.treatsUp.has(r.selector)) { this.treatsUp.add(r.selector); if (!first) this.patience.gain(r.points, r.label, this.clock.seconds); }
++      else if (!up) this.treatsUp.delete(r.selector);
++      treat ||= up;
++    }
++    return treat;
++  }
++
+   private async openDialog(): Promise<string | null> {
+     return this.page.evaluate(() => {
+       const d = [...document.querySelectorAll<HTMLElement>('dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]')]
+@@ -770,6 +799,7 @@ export class PersonaRun {
+     if (this.dialog) this.patience.damage('interruption', `"${this.dialog}" opened as the page loaded`, this.clock.seconds);
+     this.pointer = { x: extract.viewport.width / 2, y: extract.viewport.height / 2 };
+     await this.noteKeyElements();
++    await this.gameGains(true);
+     await this.freeze();
+     this.shown = await this.openTurn(true);
+     return this.shown;
+@@ -789,6 +819,7 @@ export class PersonaRun {
+       const key = `${this.path(this.view.extract.url)}|${f.term}`;
+       if (this.comprehensionCharged.has(key)) continue;
+       this.comprehensionCharged.add(key);
++      if (this.spec.task.game && f.term.startsWith('icon:')) continue;   // quitpoint: a new game's icons are skipped, not resented
+       this.patience.damage('comprehension_failed', this.view.describeTerm(f.selector, f.term), this.clock.seconds);
+     }
+     if (lookAt && g.fruitless) this.patience.damage('fruitless_look', 'a look that found nothing new', this.clock.seconds);
+@@ -920,6 +951,8 @@ export class PersonaRun {
+     // button.
+     const hit = await this.hitArea(el.selector);
+     const side = Math.min(hit ? Math.round(hit.width) : el.box.width, hit ? Math.round(hit.height) : el.box.height);
++    // quitpoint: 65 % at 42 px is a cliff no thumb meets; only tiny targets are missed
++    if (this.spec.task.game && side >= 24) return null;
+     const effects: Effect[] = [];
+     if (touch && side < 24) effects.push({ name: `touch target ${Math.floor(side)} px, under 24`, points: 45 });
+     else if (touch && side < 44) effects.push({ name: `touch target ${Math.floor(side)} px, under 44`, points: 65 });
+@@ -1053,8 +1086,14 @@ export class PersonaRun {
+           break;
+         }
+         await this.point(el!, `[${a.target}]`);
+-        const operated = await this.interact(el!);
+-        if (operated && !operated.success) { resolved = `click [${a.target}]: interaction failed`; note = this.deadClick(resolved); break; }
++        // quitpoint: under a "tap anywhere" layer the finger can't miss
++        const operated = this.spec.task.game && await this.coveredBy(el!.selector) ? null : await this.interact(el!);
++        if (operated && !operated.success) {
++          resolved = `click [${a.target}]: interaction failed`;
++          // quitpoint: a person sees that the finger landed beside it, and doesn't take the button for broken
++          if (this.spec.task.game) note = 'Your finger lands just beside it: you missed.'; else note = this.deadClick(resolved);
++          break;
++        }
+         const double = /double/i.test(a.text ?? '');
+         try {
+           this.actionAt = Date.now();
+@@ -1311,6 +1350,12 @@ export class PersonaRun {
+         break;
+       }
+       case 'wait': {
++        if (this.spec.task.game?.busy && await this.gameBusy()) {
++          const t0 = Date.now(), cap = (this.spec.task.game.watchCapSec ?? 10) * 1000;
++          while (Date.now() - t0 < cap && await this.gameBusy()) await this.page.waitForTimeout(200);
++          const sec = (Date.now() - t0) / 1000;
++          this.clock.add(sec, 'wait: watching the game play'); resolved = `wait: watched ${sec.toFixed(1)} s`; note = `You watch for about ${Math.round(sec)} seconds.`; break;
++        }
+         if (!this.op) { this.clock.add(2, 'wait'); resolved = 'wait'; note = 'You wait.'; break; }
+         const w = await this.waitForOp();
+         resolved = `wait: ${w.line}`;
+@@ -1377,16 +1422,20 @@ export class PersonaRun {
+       const extract = await this.extract();
+       if (this.keyboardChange === 'shown') note = `${note ? `${note} ` : ''}Your phone's keyboard comes up over the bottom of the screen; press Done to put it away.`;
+       else if (this.keyboardChange === 'hidden') note = `${note ? `${note} ` : ''}The keyboard goes away.`;
++      // quitpoint: a tap in a field whose keyboard is up already isn't a dead click
++      const fieldReady = !!this.spec.task.game && a.type === 'click' && ['textbox', 'searchbox', 'spinbutton'].includes(el?.role ?? '') && !!this.keyboardUp;
++      if (fieldReady && this.keyboardChange !== 'shown') note = `${note ? `${note} ` : ''}The cursor is in the field and your phone's keyboard is up, ready to type.`;
+       const pathChanged = this.path(extract.url) !== this.path(this.view.extract.url);
+       const dialogNow = await this.openDialog();
+       const dialogChanged = dialogNow !== this.dialog;
+       const newPage = pathChanged || dialogChanged;
+       const prompted = ['click', 'press', 'type', 'select'].includes(a.type) && !pathChanged;
+-      if (dialogNow && dialogChanged && !prompted) this.patience.damage('interruption', `"${dialogNow}" opened without being asked for`, this.clock.seconds);
++      const treat = this.spec.task.game ? await this.gameGains() : false;
++      if (dialogNow && dialogChanged && !prompted && !treat) this.patience.damage('interruption', `"${dialogNow}" opened without being asked for`, this.clock.seconds);
+       if (this.keyboard && hadFocus && !pathChanged && a.type !== 'sr' && !await this.focusOnElement()) {
+         this.patience.damage('focus_lost', `${resolved}: focus went back to the top of the page`, this.clock.seconds);
+       }
+-      if (a.type === 'click' && pageAction && this.signature(extract) === before) note = this.deadClick(`click [${a.target}]: nothing changed`);
++      if (a.type === 'click' && pageAction && this.signature(extract) === before && !fieldReady) note = this.deadClick(`click [${a.target}]: nothing changed`);
+       if (await this.errorsShown() > errorsBefore) this.patience.damage('error', 'an error or validation message appeared', this.clock.seconds);
+       if (!newPage && this.entered.size) {
+         const lost: string[] = [];
+@@ -1454,7 +1503,8 @@ export class PersonaRun {
+       let expectationMet: boolean | undefined, expectOnPage: string[] | undefined;
+       if (expect.length) {
+         const readable = this.readableStems();
+-        expectationMet = expect.some((w) => readable.has(w));
++        const cjk = this.spec.task.game ? `${this.readableText()} ${note}`.toLowerCase().replace(/\s+/g, '') : '';
++        expectationMet = expect.some((w) => readable.has(w) || (cjk !== '' && (/[\u3400-\u9fff]/.test(w) || fieldReady) && (cjk.includes(w) || (fieldReady && /键盘|光标|输入/.test(w)))));
+         // A word missing from the page is a wording question; a word on the page but unread is a seeing one.
+         const onPage = new Set(this.view.extract.elements.flatMap((e) => e.words.flatMap((w) => (w.text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).map(stem))));
+         expectOnPage = [...new Set(expect.filter((w) => onPage.has(w)))];
+@@ -1499,7 +1549,8 @@ export class PersonaRun {
+     const n = String(t.n).padStart(2, '0');
+     await this.page.screenshot({ path: `${this.spec.screenshotsDir}/turn-${n}.png` }).catch(() => {});
+     t.screenshot = `turn-${n}.png`;
+-    await this.saveView(`view-${n}.png`);
++    const all = await this.saveView(`view-${n}.png`);
++    if (this.spec.task.game && all) { this.lookImage = all.toString('base64'); return; }
+     // A look also shows the model that part of the persona view, for the next call only: not blurred with eccentricity
+     // (a person looking there sees it sharp), missed elements and failed words smeared.
+     const view = this.spec.task.seesPictures && t.turn.action.type === 'look' ? await this.saveView(undefined, true) : undefined;
+@@ -1515,7 +1566,8 @@ export class PersonaRun {
+   async openingScreenshot(): Promise<void> {
+     if (!this.spec.screenshotsDir) return;
+     await this.page.screenshot({ path: `${this.spec.screenshotsDir}/turn-00.png` }).catch(() => {});
+-    await this.saveView('view-00.png');
++    const all = await this.saveView('view-00.png');
++    if (this.spec.task.game && all) this.lookImage = all.toString('base64');
+   }
+ 
+   // For the replay: sharp near fixations, missed elements and failed terms smeared. Not shown to the model in sheet
+@@ -1579,7 +1631,7 @@ export class PersonaRun {
+       leakingTurns: this.leakingTurns,
+       harness: this.outcome === 'invalid',            // void: excluded from findings
+       sideEffects: this.sideEffects.map((f) => ({ ...f, check: this.spec.task.sideEffects![f.check] })),
+-      frictionPoints: this.patience.log.reduce((n, d) => n + d.points, 0),
++      frictionPoints: this.patience.log.reduce((n, d) => n + Math.max(0, d.points), 0),
+       successTurn: this.successTurn ?? null,
+       ...(this.nativeDialogs.length ? { nativeDialogs: this.nativeDialogs } : {}),
+       ...(this.spec.patience?.persist ? { persist: true as const, quitPoints: this.quitPoints() } : {}),
+diff --git a/packages/homunculus/src/runners/direct.ts b/packages/homunculus/src/runners/direct.ts
+index 851d0f2..88e6a29 100644
+--- a/packages/homunculus/src/runners/direct.ts
++++ b/packages/homunculus/src/runners/direct.ts
+@@ -5,7 +5,7 @@ import type { RunStore } from './runs.ts';
+ 
+ export async function drivePersona(store: RunStore, runId: string, complete: Complete, maxTurns?: number): Promise<string[]> {
+   const models: string[] = [];
+-  let shown = store.begin(runId), images: string[] = [];
++  let shown = store.begin(runId), images: string[] = store.imagesFor(runId);
+   maxTurns ??= store.turnLimit(runId);
+   for (let i = 0; i < maxTurns; i++) {
+     const user = i === 0 ? shown : `${store.memoryFor(runId)}\n\n${shown}`;
+diff --git a/packages/homunculus/src/runners/runs.ts b/packages/homunculus/src/runners/runs.ts
+index 771d58d..6193aa7 100644
+--- a/packages/homunculus/src/runners/runs.ts
++++ b/packages/homunculus/src/runners/runs.ts
+@@ -129,7 +129,7 @@ export class RunStore implements FirstClickHost {
+     if (spec.task.setup?.sessionStorage) await seedStorage(context, spec.task.setup.sessionStorage, 'session');
+     if (spec.task.setup?.microphone) await context.grantPermissions(MICROPHONE_GRANT, { origin: new URL(task.startUrl).origin });
+     if (spec.setupContext) await spec.setupContext(context);
+-    const brief = personaBrief(ability, archetype, spec.task.prompt, 'run', spec.task.necessity)
++    const brief = personaBrief(ability, archetype, spec.task.prompt, 'run', spec.task.necessity, !!spec.task.game)
+       + (spec.patience?.persist ? '\nThis has to get done today, whatever it takes. Giving up is not an option.' : '');
+     const live = new PersonaRun({ task, ability, archetype, jargon: spec.jargon ?? [], seed: spec.seed ?? runId, brief, screenshotsDir: dir, ...(spec.patience ? { patience: spec.patience } : {}), pageClock: spec.pageClock ?? (process.env.DXTS_PAGE_CLOCK ?? process.env.HOMUNCULUS_PAGE_CLOCK) !== '0' }, context);
+     try { await live.start(); await live.openingScreenshot(); } catch (e) { await context.close(); throw e; }
+diff --git a/packages/perceive/src/perceive/extract.ts b/packages/perceive/src/perceive/extract.ts
+index 43d9789..bd257eb 100644
+--- a/packages/perceive/src/perceive/extract.ts
++++ b/packages/perceive/src/perceive/extract.ts
+@@ -263,15 +263,27 @@ export function extractInPage({ by = 'sight', phone = false }: { by?: 'sight' |
+     ownText.get(owner)!.push(t);
+   }
+ 
++  // quitpoint: Chinese and Japanese have no spaces between words; punctuation stays with the word before it.
++  const pieces = (run: string): [number, string][] => {
++    if (!/[\u3040-\u30ff\u3400-\u9fff]/.test(run)) return [[0, run]];
++    const out: [number, string][] = [];
++    for (const s of new Intl.Segmenter('zh', { granularity: 'word' }).segment(run)) {
++      const last = out.at(-1);
++      if (last && !s.isWordLike) last[1] += s.segment; else out.push([s.index, s.segment]);
++    }
++    return out;
++  };
+   const wordsOf = (texts: Text[]): Word[] => {
+     const words: Word[] = [];
+     for (const t of texts) {
+       for (const m of t.data.matchAll(/[^\s ]+/g)) {
+-        const range = document.createRange();
+-        range.setStart(t, m.index!);
+-        range.setEnd(t, m.index! + m[0].length);
+-        const r = union([...range.getClientRects()]);
+-        if (r) words.push({ text: m[0], box: toBox(r) });
++        for (const [at, w] of pieces(m[0])) {
++          const range = document.createRange();
++          range.setStart(t, m.index! + at);
++          range.setEnd(t, m.index! + at + w.length);
++          const r = union([...range.getClientRects()]);
++          if (r) words.push({ text: w, box: toBox(r) });
++        }
+       }
+     }
+     return words;
+@@ -348,7 +360,7 @@ export function extractInPage({ by = 'sight', phone = false }: { by?: 'sight' |
+     const field = fieldText(el);
+     if (field) {
+       const r = el.getBoundingClientRect();
+-      words = field.split(/\s+/).filter(Boolean).map((w) => ({ text: w, box: toBox(r) }));
++      words = field.split(/\s+/).filter(Boolean).flatMap((f) => pieces(f).map((p) => p[1])).map((w) => ({ text: w, box: toBox(r) }));
+     }
+     if (kind === 'text' && words.length === 0) continue;
+     const box = kind === 'text' ? union(words.map((w) => new DOMRect(w.box.x - sx, w.box.y - sy, w.box.width, w.box.height))) : el.getBoundingClientRect();
+diff --git a/packages/perceive/src/perceive/observe.ts b/packages/perceive/src/perceive/observe.ts
+index a856fec..b5f3405 100644
+--- a/packages/perceive/src/perceive/observe.ts
++++ b/packages/perceive/src/perceive/observe.ts
+@@ -79,7 +79,8 @@ function readLine(mark: number, el: PerceivedElement, p: Perceived, viewport: Re
+       const t = w.text.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+       parts.push(redacted.has(t) ? '[unfamiliar term]' : w.text);
+     });
+-    const words = parts.join(' ');
++    // quitpoint: no spaces between Chinese words
++    const words = parts.join(' ').replace(/(?<=[\u3000-\u30ff\u3400-\u9fff\uff00-\uffef]) (?=[\u3000-\u30ff\u3400-\u9fff\uff00-\uffef])/g, '');
+     text = el.kind === 'text' && el.words.length > 30 && legible.size < el.words.length
+       ? ` "${words.split(' ').slice(0, 12).join(' ')} …" (about ${el.words.length} words)` : ` "${words}"`;
+   }
+diff --git a/packages/perceive/src/view.ts b/packages/perceive/src/view.ts
+index aa76564..c3446f8 100644
+--- a/packages/perceive/src/view.ts
++++ b/packages/perceive/src/view.ts
+@@ -51,10 +51,15 @@ const REGIONS: [RegExp, Region9][] = [
+   [/\b(middle|cent(er|re))\b/, 'center'],
+ ];
+ 
++// quitpoint: a persona that thinks in Chinese names places in Chinese
++const ZH_REGIONS: [RegExp, string][] = [[/左上|上左/g, ' top left '], [/右上|上右/g, ' top right '], [/左下|下左/g, ' bottom left '], [/右下|下右/g, ' bottom right '],
++  [/中间|中央|中部|正中/g, ' middle '], [/顶部|顶上|顶端|上面|上方/g, ' top '], [/底部|底下|下面|下方/g, ' bottom '], [/左边|左侧/g, ' left '], [/右边|右侧/g, ' right ']];
++const zhRegions = (text: string): string => ZH_REGIONS.reduce((t, [re, to]) => t.replace(re, to), text);
++
+ export function regionsFrom(text: string): Region9[] {
+   const any = new RegExp(REGIONS.map(([re]) => `(${re.source})`).join('|'), 'g');
+   const out: Region9[] = [];
+-  for (const m of text.toLowerCase().matchAll(any)) {
++  for (const m of zhRegions(text).toLowerCase().matchAll(any)) {
+     const region = REGIONS.find(([re]) => new RegExp(`^(?:${re.source})$`).test(m[0]))?.[1];
+     if (region && !out.includes(region)) out.push(region);
+   }

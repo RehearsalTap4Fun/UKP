@@ -1,0 +1,25 @@
+id: first-days-zh
+prompt: >
+  朋友给你发了一个免费游戏的链接。用手机玩玩看，能玩到哪算哪。没有什么非完成不可的；想玩就接着玩，不想玩了就走。
+scentGoal: >
+  我想试试朋友发来的新游戏。我预计要开一局新游戏，起个名字，看看我的英雄，开始挑战，打赢，领取奖励，升级队伍，然后去下一天。
+setup: { localStorage: { shouku-lang: zh } }
+startUrl: /
+success: { kind: state, expression: "(JSON.parse(localStorage.getItem('shouku-saves-v1')||'[]')[0]||{}).floor >= 6" }
+checkpoints:
+  - { id: account, label: made an account, check: { kind: state, expression: "!!JSON.parse(localStorage.getItem('shouku-saves-v1')||'[]')[0]" } }
+  - { id: d1, label: held day 1, check: { kind: state, expression: "(JSON.parse(localStorage.getItem('shouku-saves-v1')||'[]')[0]||{}).floor >= 1" } }
+  - { id: d3, label: held day 3, check: { kind: state, expression: "(JSON.parse(localStorage.getItem('shouku-saves-v1')||'[]')[0]||{}).floor >= 3" } }
+necessity: want
+openEnded: true
+maxActions: 4
+game:
+  settleMs: 700
+  busy: "!!document.querySelector('.replay-note') && !document.querySelector('.result')"
+  watchCapSec: 10
+  # 分值是假设，等真人数据来校准
+  rewards:
+    - { selector: .result-win, label: won a day, points: 1 }
+    - { selector: .reveal, label: a new hero or room appears, points: 2 }
+  progress:
+    - { expression: "(JSON.parse(localStorage.getItem('shouku-saves-v1')||'[]')[0]||{}).floor || 0", label: days held, points: 2 }

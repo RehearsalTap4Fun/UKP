@@ -1,0 +1,16 @@
+id: newcomer
+report:
+  name: Someone trying a free browser game a friend sent
+  bio: Plays idle and strategy games on the phone in spare minutes; has never seen this one.
+  basis: written by hand for the first quitpoint trial
+context: Plays phone games in spare minutes and drops the ones that don't click. Has never seen this game before.
+domainKnowledge: 0
+knowledge:
+  familiar: [heroes, level up, summon, gold, team, attack, equipment, guild]
+  unfamiliar: []
+  habits:
+    - text: taps the biggest or brightest button when unsure
+profile:
+  name: Rowan
+goals:
+  - first-days

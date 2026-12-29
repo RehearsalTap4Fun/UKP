@@ -1,0 +1,26 @@
+id: first-days
+prompt: >
+  A friend sent you a link to this free game. Try it on your phone and see how far you get. You have nothing you must
+  finish; keep playing while you want to, and leave when you don't.
+scentGoal: >
+  I want to try this new game my friend sent me. I expect to start a new game, enter a name, see my heroes, start a
+  battle, win, collect the rewards, make my team stronger and go on to the next day.
+startUrl: /
+success: { kind: state, expression: "(JSON.parse(localStorage.getItem('shouku-saves-v1')||'[]')[0]||{}).floor >= 6" }
+checkpoints:
+  - { id: account, label: made an account, check: { kind: state, expression: "!!JSON.parse(localStorage.getItem('shouku-saves-v1')||'[]')[0]" } }
+  - { id: d1, label: held day 1, check: { kind: state, expression: "(JSON.parse(localStorage.getItem('shouku-saves-v1')||'[]')[0]||{}).floor >= 1" } }
+  - { id: d3, label: held day 3, check: { kind: state, expression: "(JSON.parse(localStorage.getItem('shouku-saves-v1')||'[]')[0]||{}).floor >= 3" } }
+necessity: want
+openEnded: true
+maxActions: 8
+game:
+  settleMs: 700
+  busy: "!!document.querySelector('.replay-note') && !document.querySelector('.result')"
+  watchCapSec: 10
+  # 分值是假设，等真人数据来校准
+  rewards:
+    - { selector: .result-win, label: won a day, points: 1 }
+    - { selector: .reveal, label: a new hero or room appears, points: 2 }
+  progress:
+    - { expression: "(JSON.parse(localStorage.getItem('shouku-saves-v1')||'[]')[0]||{}).floor || 0", label: days held, points: 2 }
