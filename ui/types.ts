@@ -53,6 +53,8 @@ export type EventRow = {
   reason: string;
   diary: string;
   issue: string;
+  last_result?: string;
+  progress?: string;
   emotion: string;
   memory: string;
   kind: string;
@@ -90,6 +92,17 @@ export type Report = {
   unrated: string[];
   missing: number[];
 };
+export type Patience = {
+  max: number;
+  left: number;
+  leave: number | null;
+  steps: {
+    seq: number;
+    left: number;
+    changes: { points: number; reason: string }[];
+  }[];
+  others: { name: string; leave: number | null }[];
+};
 export type Task = {
   id: string;
   plan: string;
@@ -102,6 +115,8 @@ export type Task = {
   message: string;
   player: Player;
   seconds: number;
+  wall?: number;
+  patience: Patience;
   preview: string | null;
   created: number;
   updated: number;

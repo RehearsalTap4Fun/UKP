@@ -9,6 +9,7 @@ from playwright.async_api import Error as BrowserError
 
 from .analysis import validate_report
 from .gateway import Unavailable
+from .patience import THINK_SECONDS
 from .schema import can_end_early, uid
 from .store import FINAL, Conflict
 from .web import Browser, change
@@ -188,7 +189,8 @@ class Worker:
             "count": t.get("skipped", {}).get("count", 0) + 1,
         }
         t.update(
-            seconds=round(t["seconds"] + time.monotonic() - started, 2),
+            seconds=round(t["seconds"] + THINK_SECONDS, 2),
+            wall=round(t.get("wall", t["seconds"]) + time.monotonic() - started, 2),
             stale=0,
             message=f"已跳过（{reason}），正在选择其他玩法",
         )
@@ -266,12 +268,18 @@ class Worker:
                 message=a.label,
             )
             self.db.save(t)
+            sent = time.monotonic()
             await tab.send(a)
             last = await tab.frame()
+            # The model's own thinking time isn't play: a person's is counted instead.
+            played = round(THINK_SECONDS + time.monotonic() - sent, 2)
             after = folder / f"{seq:04d}-after.png"
             after.write_bytes(last)
             await tab.checkpoint()
-            t["seconds"] = round(t["seconds"] + time.monotonic() - started, 2)
+            t["wall"] = round(
+                t.get("wall", t["seconds"]) + time.monotonic() - started, 2
+            )
+            t["seconds"] = round(t["seconds"] + played, 2)
             changed = change(first, last) > 0.003
             event = dict(
                 **a.model_dump(),
@@ -287,6 +295,7 @@ class Worker:
                 changed=changed,
                 outcome="observed",
                 elapsed=t["seconds"],
+                played=played,
                 attempt=t["attempt"],
             )
             if a.exit_intent or a.kind == "abandon":

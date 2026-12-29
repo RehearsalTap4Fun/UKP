@@ -17,6 +17,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .analysis import comparison, markdown, validate_report
 from .gateway import Subscription, Unavailable
 from .grouping import Groupings
+from .patience import ledger
 from .schema import (
     DIMENSIONS,
     MAX_PLAYERS,
@@ -114,6 +115,7 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None):
 
     def public(t):
         row = {k: v for k, v in t.items() if k not in {"lease", "pending", "alias"}}
+        row["patience"] = ledger(t)
         if t["report"]:
             row["report"] = validate_report(t, t["report"], db.root)
         return row

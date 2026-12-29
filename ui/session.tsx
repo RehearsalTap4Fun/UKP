@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import {
   Task,
+  Patience,
   Plan,
   activity,
   label,
@@ -27,6 +28,31 @@ import {
   timeProgress,
 } from "./types";
 import { Avatar, Badge, Controls } from "./common";
+
+function patienceText(p: Patience) {
+  const when = (leave: number | null) =>
+    leave ? `第 ${leave} 步离开` : "未离开";
+  return (
+    `剩 ${p.left}/${p.max}，${when(p.leave)}。换成` +
+    p.others.map((x) => x.name + when(x.leave)).join("，") +
+    "。扣分规则是假设值，仅供比较。"
+  );
+}
+
+function PatienceStep({ patience, seq }: { patience: Patience; seq: number }) {
+  const step = patience.steps.find((x) => x.seq === seq);
+  if (!step) return null;
+  return (
+    <>
+      <br />
+      <b>耐心</b>
+      {`${step.left}/${patience.max}`}
+      {step.changes.map(
+        (c) => ` · ${c.reason} ${c.points > 0 ? "+" : ""}${c.points}`,
+      )}
+    </>
+  );
+}
 
 export type SessionProps = {
   task: Task;
@@ -352,6 +378,7 @@ export function Session({
                           ? "画面有变化，结果请看前后帧"
                           : "未见明显画面变化"}
                         {e.issue !== "无" && " · " + e.issue}
+                        <PatienceStep patience={t.patience} seq={e.seq} />
                       </div>
                     )}
                   </div>
@@ -401,6 +428,8 @@ export function Session({
                   首次退出意愿: t.first_intent
                     ? "第 " + t.first_intent + " 步"
                     : "未记录",
+                  耐心推算: patienceText(t.patience),
+                  实际运行: duration(t.wall ?? t.seconds) + "，含模型思考",
                 }).map(([k, v]) => (
                   <div key={k}>
                     <dt>{k}</dt>

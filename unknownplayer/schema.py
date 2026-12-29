@@ -235,6 +235,8 @@ class Action(Record):
     memory: Text
     exit_intent: bool
     issue: Literal["无", "游戏阻碍", "识别存疑", "执行异常", "暂无法判断"]
+    last_result: Literal["无", "有效果", "没反应", "不确定"] = "无"
+    progress: Literal["无", "小进展", "大进展"] = "无"
     diary: Text
 
 

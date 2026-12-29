@@ -1,0 +1,104 @@
+import asyncio
+import time
+
+from test_runtime import Fake, page_server, start
+
+from unknownplayer.patience import budget, ledger, replay
+from unknownplayer.worker import Worker
+
+
+def step(seq, **kw):
+    return {
+        **dict(seq=seq, kind="click", changed=True, played=5, issue="无"),
+        **dict(last_result="有效果", progress="无"),
+        **kw,
+    }
+
+
+def points(rows):
+    return [[c["points"] for c in row["changes"]] for row in rows]
+
+
+def test_time_costs_one_point_every_fifteen_seconds():
+    rows, leave = replay([step(i) for i in range(1, 8)], 12)
+    assert points(rows) == [[], [], [-1], [], [], [-1], []]
+    assert leave is None and rows[-1]["left"] == 10
+
+
+def test_no_response_escalates_and_blockage_is_charged_once():
+    events = [
+        step(1, played=0),
+        step(2, played=0, last_result="没反应"),
+        step(3, played=0, last_result="没反应", issue="游戏阻碍"),
+        step(4, played=0, issue="游戏阻碍"),
+        step(5, played=0, last_result="没反应"),
+    ]
+    assert points(replay(events, 12)[0]) == [[], [-1], [-2, -2], [], [-1]]
+
+
+def test_pixels_settle_only_what_the_player_left_open():
+    def cost(**kw):
+        return points(replay([step(1, played=0, **kw), after], 12)[0])[1]
+
+    after = step(2, played=0, last_result="不确定")
+    assert cost(changed=False) == [-1]
+    assert cost(changed=True) == []
+    assert cost(changed=False, kind="wait") == []
+    after = step(2, played=0)
+    assert cost(changed=False) == []
+
+
+def test_gains_are_capped_and_patience_does_not_revive():
+    rows, leave = replay([step(1, played=0, progress="大进展")], 12)
+    assert rows[0]["left"] == 12 and leave is None
+    events = [step(1, played=30), step(2, played=0, progress="大进展")]
+    rows, leave = replay(events, 2)
+    assert leave == 1 and [row["left"] for row in rows] == [0, 0]
+
+
+def test_one_reward_over_several_screens_counts_once():
+    gains = ["大进展", "大进展", "小进展", "无", "大进展"]
+    events = [step(i, played=0, progress=x) for i, x in enumerate(gains, 1)]
+    assert points(replay(events, 12)[0]) == [[3], [], [1], [], [3]]
+
+
+def test_ledger_compares_types_and_restarts_on_continuation():
+    assert [budget(x) for x in (0, 50, 100)] == [4, 12, 20]
+    task = dict(
+        player=dict(patience=50),
+        events=[step(i, played=15) for i in range(1, 16)],
+    )
+    row = ledger(task)
+    assert row["leave"] == 12 and row["left"] == 0
+    assert [x["leave"] for x in row["others"]] == [7, 12, None]
+    row = ledger({**task, "prior_steps": 13})
+    assert row["left"] == 10 and [x["seq"] for x in row["steps"]] == [14, 15]
+
+
+def test_old_records_without_new_fields_still_work():
+    old = [dict(seq=i, kind="click", changed=False, issue="无") for i in (1, 2)]
+    assert ledger(dict(player=dict(patience=50), events=old))["left"] == 11
+    empty = ledger(dict(player=dict(patience=50), events=[]))
+    assert empty["left"] == empty["max"] == 12
+
+
+def test_model_thinking_is_not_play_time(tmp_path):
+    class Slow(Fake):
+        async def decide(self, task, image):
+            await asyncio.sleep(6)
+            return await super().decide(task, image)
+
+    async def case(url):
+        db, plan = start(tmp_path, url)
+        began = time.monotonic()
+        await Worker(db, Slow()).tick()
+        total = time.monotonic() - began
+        t = db.tasks(plan["id"])[0]
+        event = t["events"][0]
+        assert t["seconds"] == event["played"] == event["elapsed"]
+        assert 6 < t["wall"] < total
+        # Three seconds are counted instead of the six the model took.
+        assert t["wall"] - t["seconds"] > 2.5
+
+    with page_server() as url:
+        asyncio.run(case(url))

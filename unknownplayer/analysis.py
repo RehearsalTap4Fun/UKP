@@ -141,6 +141,17 @@ def comparison(tasks):
     )
 
 
+def patience_line(row):
+    def when(leave):
+        return f"第 {leave} 步" if leave else "未离开"
+
+    others = "，".join(f"{x['name']}{when(x['leave'])}" for x in row["others"])
+    return (
+        f"耐心推算　本人剩 {row['left']}/{row['max']}，{when(row['leave'])}　同一段经历换成{others}"
+        "　扣分规则为假设值，未经真人校准，不能当作流失预测。"
+    )
+
+
 def markdown(plan, tasks):
     """Portable report with stable local evidence references and explicit sample counts."""
     import re
@@ -197,6 +208,8 @@ def markdown(plan, tasks):
                 "",
             ]
         )
+        if task.get("patience"):
+            lines.extend([patience_line(task["patience"]), ""])
         if not r:
             lines.append("尚无完整个人报告，未纳入评分。")
             continue

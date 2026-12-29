@@ -285,6 +285,7 @@ class Store:
             parent=old["id"],
             prior_steps=len(old["events"]),
             prior_seconds=old["seconds"],
+            wall=old.get("wall", old["seconds"]),
             check_alias=old["alias"] in old_state.read_text(encoding="utf8"),
             **{
                 k: old[k]

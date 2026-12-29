@@ -367,11 +367,16 @@ clock.remaining_seconds 为 null 表示不限时。clock.can_end_early 为真时
 若 skipped 非空，上次动作因保护规则未执行，count 是连续跳过次数。根据当前画面自主改选其他玩法或返回，不要重试该操作、绕过保护或将其当成游戏故障。不要仅因跳过动作就结束体验。
 请记住最近操作坐标。changed 仅表示画面像素变化，背景动画不算进展。若连续两次在同一区域未达到预期，换个明显不同的落点或采用其他可见方案。必要时合理停止。
 用中文短语回答。label 具体动作，observation 当前画面事实，reason 简述动机，expected 可见预期，emotion 当前感受，memory 本人新学到的内容或空串，diary 一句第一人称自述。勿预测尚未发生的结果。
+last_result 对照 recent 里最后一个动作的预期和当前画面，判断它是否起作用。该变的没变就填没反应，背景动画不算作用，首步或等待后填无。
+progress 只看当前画面新出现的收获。过关、抽到新角色、解锁新内容填大进展，领到奖励、数值变强填小进展，其余填无。同一收获只报一次。
 档案与记忆 """ + json.dumps(player_context(t), ensure_ascii=False)
         shape = Action.model_json_schema()
+        # Structured output needs every field, including those with defaults.
+        shape["required"] = list(shape["properties"])
         for field in shape["properties"].values():
             for name in ("maxLength", "minLength", "minimum", "maximum"):
                 field.pop(name, None)
+            field.pop("default", None)
         try:
             return Action.model_validate(
                 await self.infer(
