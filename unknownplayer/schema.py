@@ -192,6 +192,8 @@ class Plan(Record):
     player_policy: Literal["classic", "feedback-v1"] | None = Field(
         None, exclude_if=lambda value: value is None
     )
+    # Which paired device plays. "any" takes whichever is free, omission means this computer.
+    device: Identity | None = Field(None, exclude_if=lambda value: value is None)
     steps: int | None = Field(None, ge=1, le=500)
     minutes: int | None = Field(None, ge=1, le=240)
     # Omit the default to preserve existing publish request signatures.

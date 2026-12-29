@@ -17,6 +17,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .analysis import assessment, comparison, markdown, segment_stats, validate_report
 from .gateway import Subscription, Unavailable
 from .grouping import Groupings
+from .hub import Hub
 from .patience import ledger
 from .schema import (
     DIMENSIONS,
@@ -50,6 +51,8 @@ TASK_FIELDS = {
     "attempt",
     "created",
     "updated",
+    "target",
+    "runner",
     "seconds",
     "wall",
     "preview",
@@ -140,11 +143,13 @@ class Description(Record):
     description: str = Field(min_length=2, max_length=400)
 
 
-def create_app(root, run=True, *, restart_token=None, on_restart=None):
+def create_app(root, run=True, *, restart_token=None, on_restart=None, lan=False):
     db = Store(root)
     provider = Subscription(db)
     groupings = Groupings(db, provider)
     worker = Worker(db, provider, on_final=groupings.after_task)
+
+    hub = Hub(db, on_final=groupings.after_task)
 
     async def probe():
         with suppress(Unavailable):
@@ -176,6 +181,8 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None):
     api.add_middleware(
         TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"]
     )
+
+    api.state.hub = hub
 
     @api.middleware("http")
     async def local(request: Request, next_handler):
@@ -282,6 +289,8 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None):
             provider=db.settings()["provider"],
             budget_usd=db.settings()["budget_usd"],
             spent_usd=db.spent(),
+            lan=lan,
+            devices=hub.devices(),
             projects=db.projects(),
             players=db.all("player"),
             audits={p["id"]: db.recent_audit(p["id"]) for p in db.projects()},
@@ -303,6 +312,17 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None):
             with suppress(Unavailable):
                 await provider.check()
         return saved
+
+    @api.post("/v1/devices/code")
+    async def device_code():
+        if not lan:
+            raise Conflict("未开启局域网设备接入，请设置 UP_LAN=1 后重新启动")
+        return hub.new_code()
+
+    @api.post("/v1/devices/{key}/remove")
+    async def remove_device(key: Identity):
+        hub.remove(key)
+        return {"devices": hub.devices()}
 
     @api.post("/v1/subscription")
     async def check():

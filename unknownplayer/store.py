@@ -18,8 +18,15 @@ class Conflict(Exception):
 FINAL = {"done", "cancelled", "failed"}
 
 
-def prevents_restart(task):
+def elsewhere(task):
+    """Played by a paired device, or reserved for one. Never by this computer."""
     return bool(
+        task.get("runner") or task.get("target", "local") not in ("local", "any")
+    )
+
+
+def prevents_restart(task):
+    return not elsewhere(task) and bool(
         task.get("lease")
         or task.get("pending")
         or task.get("state") not in FINAL | {"paused", "blocked"}
@@ -221,6 +228,27 @@ class Store:
                     self.put("task", t)
             return new
 
+    def adopt_project(self, project):
+        """On a device: follow the workbench, and stop runs published before a change."""
+        with self.tx():
+            old = self.find("project", project["id"])
+            if old == project:
+                return
+            self.put("project", project)
+            for t in self.tasks():
+                if (
+                    t["project"] == project["id"]
+                    and t["state"] not in FINAL
+                    and t["build"] != project
+                ):
+                    t.update(
+                        state="blocked",
+                        message="项目策略或游戏版本已变更，请核对后恢复",
+                        cause="policy",
+                        lease=None,
+                    )
+                    self.put("task", t)
+
     def continuation(self, source, project, players):
         plan = self.find("plan", source)
         if (
@@ -250,6 +278,8 @@ class Store:
                 or t["id"] in linked
             ):
                 raise Conflict("请使用已完成且未续玩的原始玩家和存档")
+            if t.get("runner"):
+                raise Conflict("存档在当时执行的设备上，暂不支持在工作台续玩")
             if t["seconds"] >= player["session"] * 60:
                 raise Conflict(player["name"] + "已达到档案时长")
             state = self.root / "sessions" / (t["id"] + ".json")
@@ -326,6 +356,11 @@ class Store:
                     saved and saved.get("project", "pilot") != item.project
                 ):
                     raise Conflict("请使用本项目的玩家档案")
+            target = item.device or "local"
+            if target not in ("local", "any") and not self.find("device", target):
+                raise Conflict("没有此设备，请刷新后重选")
+            if item.source and target != "local":
+                raise Conflict("沿用存档只能在保存存档的这台电脑上进行")
             previous = (
                 self.continuation(item.source, project, raw["players"])
                 if item.source
@@ -367,6 +402,7 @@ class Store:
                     slot="local",
                     required=["web"],
                     device=None,
+                    target=target,
                     owner="local",
                     attempt=0,
                     events=[],
@@ -401,6 +437,7 @@ class Store:
             for t in self.tasks():
                 if (
                     t["state"] == "waiting"
+                    and not elsewhere(t)
                     and t.get("next", 0) <= now
                     and t["cause"] in ("quota", "retry")
                 ):
@@ -410,6 +447,9 @@ class Store:
     def recover(self):
         with self.tx():
             for t in self.tasks():
+                # A paired device keeps playing while this workbench restarts.
+                if elsewhere(t):
+                    continue
                 if t["state"] in ("running", "pausing", "cancelling"):
                     cancel = t["state"] == "cancelling"
                     t.update(
@@ -423,7 +463,7 @@ class Store:
     def claim(self, device, capabilities=("web",), *, slot="local"):
         now = time.time()
         with self.tx():
-            tasks = self.tasks()
+            tasks = [t for t in self.tasks() if not elsewhere(t)]
             # A local setting spans all projects. Count pausing jobs until release.
             active = [t for t in tasks if t["lease"]]
             if len(active) >= self.parallel_limit() or any(
@@ -499,19 +539,30 @@ class Store:
     def control(self, key, verb):
         with self.tx():
             t = self.get(key)
-            active = bool(t["lease"])
+            remote = t.get("runner")
+            active = t["state"] in ("running", "pausing") if remote else t["lease"]
+            if remote and t["state"] == "cancelling" and verb == "cancel":
+                # The device may never come back. Its later reports are refused.
+                t.update(
+                    state="cancelled",
+                    message="已取消，未等设备确认",
+                    command=None,
+                    updated=time.time(),
+                )
+                self.put("task", t)
+                return t
             if t["state"] in FINAL or t["state"] == "cancelling":
                 raise Conflict("任务已经结束")
             if verb == "pause":
                 t.update(
-                    state="pausing" if active else "paused",
+                    state="pausing" if active or remote else "paused",
                     message="手动暂停",
                     cause="manual",
                 )
             elif verb == "cancel":
                 t.update(
-                    state="cancelling" if active else "cancelled",
-                    message="已取消",
+                    state="cancelling" if active or remote else "cancelled",
+                    message="正在通知设备取消" if remote else "已取消",
                     cause="manual",
                 )
             elif verb == "resume" and not active:
@@ -528,6 +579,8 @@ class Store:
                 t.update(state="queued", message="", cause="", build=p, stale=0)
             else:
                 raise Conflict("当前状态不支持此操作")
+            if remote:
+                t["command"] = {"id": uid(), "verb": verb}
             t["updated"] = time.time()
             self.put("task", t)
             return t
