@@ -69,6 +69,7 @@ class Browser:
         self.build = t["build"]
         self.w, self.h = self.build["width"], self.build["height"]
         self.scene = 0
+        self.layout = 0
         self.redactions = []
         self.state = db.root / "sessions" / (t["id"] + ".json")
         self.state.parent.mkdir(exist_ok=True)
@@ -171,9 +172,13 @@ class Browser:
         if observe:
             if getattr(self, "surface", None):
                 try:
-                    continuous = await self.surface.evaluate("test=>test()")
+                    same_layout, continuous = await self.surface.evaluate(
+                        "test=>[test('layout'),test()]"
+                    )
                 except Error:  # the page (and its JS context) was replaced
-                    continuous = False
+                    same_layout = continuous = False
+                if not same_layout:
+                    self.layout += 1
                 if not continuous:
                     self.scene += 1
                 await self.surface.dispose()
@@ -188,6 +193,7 @@ class Browser:
                 // blinking elsewhere must not reset focus or replenish looks.
                 const sceneLayer = e=>{
                     if (dialog(e)) return true;
+                    if (getComputedStyle(e).pointerEvents === 'none') return false;
                     const r = e.getBoundingClientRect();
                     const w = Math.max(0, Math.min(innerWidth,r.right)-Math.max(0,r.left));
                     const h = Math.max(0, Math.min(innerHeight,r.bottom)-Math.max(0,r.top));
@@ -197,10 +203,27 @@ class Browser:
                 const layers = new Set([...initial].filter(sceneLayer));
                 const anchor = ()=>[location.href,scrollX,scrollY,innerWidth,innerHeight];
                 const start = anchor();
+                let moved = false;
+                const onScroll = ()=>{moved=true;};
+                document.addEventListener('scroll', onScroll, {capture:true,once:true});
                 return point=>{
-                    if (!anchor().every((value,i)=>value===start[i])) return false;
+                    const aligned = anchor().every((value,i)=>value===start[i]);
+                    if (point==='layout') {
+                        document.removeEventListener('scroll', onScroll, true);
+                        return aligned && !moved;
+                    }
+                    // Inner scrolling invalidates a comparison or pending input.
+                    // It must not replenish looks on an otherwise stable page.
+                    if (!aligned || (point && moved)) return false;
                     if (point) return document.hasFocus() &&
-                        document.elementsFromPoint(...point).filter(overlay).every(e=>initial.has(e));
+                        document.elementsFromPoint(...point).every(hit=>{
+                            // A click-through wrapper can still have interactive
+                            // children. It won't itself appear in elementsFromPoint.
+                            for (let e=hit; e; e=e.parentElement) {
+                                if (overlay(e) && !initial.has(e)) return false;
+                            }
+                            return true;
+                        });
                     const current = visible().filter(sceneLayer);
                     return layers.size===current.length && current.every(e=>layers.has(e));
                 };

@@ -18,7 +18,7 @@ from unknownplayer.worker import Worker
 
 
 class Screen:
-    capabilities = frozenset({"web", "limited-v1"})
+    capabilities = frozenset({"web", "limited-v1", "personal-feedback-v1"})
 
     def __init__(self, db, task):
         self.sent = []
@@ -69,11 +69,25 @@ class Script(Fake):
         return action(kind="stop") if row is None else action(**row)
 
 
-def run(tmp_path, rows, *, adapter=Screen, **options):
+def use_old_feedback(db):
+    """Recreate the stored shape of a limited plan published before separation."""
+    with db.tx():
+        task = db.tasks()[0]
+        snapshot = db.find("plan", task["plan"])
+        for row in (snapshot, task):
+            row.pop("feedback_source", None)
+        task["required"] = ["web", "limited-v1"]
+        db.put("plan", snapshot)
+        db.put("task", task)
+
+
+def run(tmp_path, rows, *, adapter=Screen, old_feedback=False, **options):
     db = Store(tmp_path)
     db.publish(
         plan(**{"steps": len(rows), "vision_policy": "limited-v1", **options}), "p"
     )
+    if old_feedback:
+        use_old_feedback(db)
     model = Script(rows)
     screen = adapter(db, db.tasks()[0])
 
@@ -262,6 +276,42 @@ def test_blinking_hint_preserves_focus_and_budget_but_not_permission_to_click(tm
     with page_server(
         "<div id=hint style='position:fixed;top:4px;left:4px;font-size:10px'>+1</div>"
         "<div id=shield hidden style='position:fixed;inset:48%'></div>"
+    ) as url:
+        asyncio.run(case(url))
+
+
+def test_click_through_toast_does_not_reset_a_look_but_modal_still_does(tmp_path):
+    async def case(url):
+        db, published = start(tmp_path, url, vision_policy="limited-v1")
+        async with Browser(db, db.tasks(published["id"])[0]) as tab:
+            before = await tab.frame()
+            scene, layout = tab.scene, tab.layout
+            await tab.page.evaluate("toast.hidden=false")
+            assert await tab.fresh(before, action())
+            await tab.page.evaluate("""toast.innerHTML =
+                '<span style="position:absolute;inset:48%;pointer-events:auto"></span>'""")
+            assert not await tab.fresh(before, action())
+            await tab.frame()
+            assert tab.scene == scene and tab.layout == layout
+            await tab.page.evaluate("toast.hidden=true")
+            await tab.frame()
+            assert tab.scene == scene
+            await tab.page.evaluate(
+                "toast.setAttribute('role','dialog');toast.hidden=false"
+            )
+            await tab.frame()
+            assert tab.scene != scene and tab.layout == layout
+            # Scrolling inside a nested panel can move a label even when the
+            # window's scroll position didn't change.
+            prior_scene = tab.scene
+            await tab.page.evaluate("pane.scrollTop=80")
+            await tab.page.wait_for_function("pane.scrollTop===80")
+            await tab.frame()
+            assert tab.layout != layout and tab.scene == prior_scene
+
+    with page_server(
+        "<div id=toast hidden style='position:fixed;inset:0;pointer-events:none'>+1</div>"
+        "<div id=pane style='overflow:auto;height:35px'><p style='height:200px'>A</p></div>"
     ) as url:
         asyncio.run(case(url))
 

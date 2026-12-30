@@ -226,6 +226,7 @@ export type Patience = {
 };
 export type Task = {
   player_policy?: PlayerPolicy;
+  feedback_source?: string;
   vision_policy?: VisionPolicy;
   allow_look?: boolean;
   view_status?: ViewStatus;
@@ -351,6 +352,7 @@ export type State = {
   relay_waiting?: number;
   supports_player_policy?: boolean;
   supports_vision_policy?: boolean;
+  personal_feedback_capability?: string;
   limited_vision_enabled?: boolean;
   supports_unlimited_time?: boolean;
   max_parallel?: number;

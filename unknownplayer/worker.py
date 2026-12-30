@@ -14,10 +14,19 @@ from .patience import THINK_SECONDS
 from .player_state import apply_observation
 from .schema import Action, can_end_early, uid
 from .store import FINAL, Conflict
-from .vision import LOOK_SECONDS, MAX_LOOKS, Gaze, limited
+from .vision import LOOK_SECONDS, MAX_LOOKS, Gaze, limited, personal_feedback
 from .web import Browser, change
 
 log = logging.getLogger(__name__)
+
+
+def frame_record(tab, data):
+    """Bind a redacted capture to its layout without recording page contents or URLs."""
+    return {
+        "digest": sha256(data).hexdigest(),
+        "layout": getattr(tab, "layout", None),
+        "masks": list(getattr(tab, "redactions", ())),
+    }
 
 
 class Worker:
@@ -266,6 +275,8 @@ class Worker:
             seq = len(t["events"]) + 1
             started = time.monotonic()
             first = await tab.frame()
+            if personal_feedback(t):
+                before_record = frame_record(tab, first)
             key = uid()
             before = folder / (
                 f"{seq:04d}-before-{key}.png" if gaze else f"{seq:04d}-before.png"
@@ -451,9 +462,20 @@ class Worker:
                 event["vision"] = t.pop("decision_view")
                 if a.kind == "click":
                     event["outside_clear"] = not view.contains(a.x, a.y)
-            apply_observation(
-                t, a, event, prior_png=input_png, current_png=view.png if view else None
-            )
+            if personal_feedback(t):
+                event["frame_record"] = {
+                    "before": before_record,
+                    "after": frame_record(tab, last),
+                }
+                apply_observation(t, a, event)
+            else:
+                apply_observation(
+                    t,
+                    a,
+                    event,
+                    prior_png=input_png,
+                    current_png=view.png if view else None,
+                )
             t.pop("skipped", None)
             t["events"].append(event)
             t.update(pending=None, preview=after.name, observed=time.time(), stale=0)
@@ -462,8 +484,8 @@ class Worker:
                 t.update(phase="analysis", finish=finish, message="正在生成个人报告")
             self.db.receipt(t, key)
             if gaze:
-                if event["input_sent"]:
-                    # A look, wait or discarded attempt cannot replace this baseline.
+                if event["input_sent"] and not personal_feedback(t):
+                    # Only older, calibrated plans keep a personal-image baseline.
                     input_png = view.png
                 gaze.commit(view, event)
             self.require(t)

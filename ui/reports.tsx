@@ -24,6 +24,7 @@ import {
 import { PlayerFeedback, SegmentDetails, evidenceText } from "./evidence";
 import { Avatar, Badge, Empty } from "./common";
 import { ReportOverview } from "./reportOverview";
+import { FeedbackReview } from "./feedbackReview";
 
 type Jump = (t: Task, i?: number) => void;
 function ReportNote({
@@ -197,14 +198,19 @@ export function Reports({
             <p>
               {active.player.archetype}　/　{active.finish}　/　{active.model}
             </p>
+            {active.feedback_source && <h4>模型复盘</h4>}
             <p>{r.summary}</p>
             <h4>实际体验深度</h4>
             <p>
               {r.coverage}{" "}
               {plan.mode === "target" &&
-                (r.goal_met ? "· 目标达成" : "· 目标尚未证实达成")}
+                (active.feedback_source ? "· 模型对本段的判断 " : "· ") +
+                  (r.goal_met ? "目标达成" : "目标尚未证实达成")}
             </p>
           </article>
+          {active.feedback_source === "personal-feedback-v1" && (
+            <FeedbackReview key={active.id} task={active} />
+          )}
           <SegmentDetails task={active} jump={jump} />
           <article className="card pad">
             <h2>分项评价</h2>

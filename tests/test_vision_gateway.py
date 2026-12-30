@@ -25,7 +25,7 @@ def test_signed_off_only_one_personal_image_and_no_side_channels(
     db = Store(tmp_path)
     db.set_settings(ExecutionSettings(provider=provider))
     db.publish(plan(vision_policy="limited-v1", player_policy=policy), "case")
-    t = db.claim("web", {"web", "limited-v1"})
+    t = db.claim("web", {"web", "limited-v1", "personal-feedback-v1"})
     path = tmp_path / "frames" / t["id"]
     path.mkdir(parents=True)
     image = path / "0001-view-0123456789abcdef.png"
@@ -152,11 +152,12 @@ def test_outbound_denies_changed_vision_or_another_decision_even_with_valid_leas
 ):
     db = Store(tmp_path)
     db.publish(plan(vision_policy="limited-v1"), "case")
-    t = db.claim("web", {"web", "limited-v1"})
+    t = db.claim("web", {"web", "limited-v1", "personal-feedback-v1"})
     t["decision_view"] = {"file": "0001-view-0123456789abcdef.png", "attempt": 1}
     db.save(t)
     for changes in (
         dict(vision_policy="full"),
+        {"feedback_source": None},
         dict(decision_view={"file": "0001-view-1234567890abcdef.png"}),
     ):
         with (

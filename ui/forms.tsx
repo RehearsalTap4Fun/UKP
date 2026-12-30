@@ -349,7 +349,10 @@ export function CreatePlan({
     limited &&
     !resume &&
     chosen?.online &&
-    !chosen.capabilities?.includes("limited-v1");
+    (!chosen.capabilities?.includes("limited-v1") ||
+      (playerPolicy === "feedback-v1" &&
+        !!s.personal_feedback_capability &&
+        !chosen.capabilities.includes(s.personal_feedback_capability)));
   const disabledVision = limited && s.limited_vision_enabled === false;
   const [timeLimit, setTimeLimit] = useState({
     unlimited: copy?.unlimited_time ?? false,
@@ -594,7 +597,7 @@ export function CreatePlan({
           </div>
           {incompatible && (
             <small className="danger" role="alert">
-              所选设备未声明支持有限视野，请更新设备或改选其他设备。
+              所选设备不支持当前视野或反馈版本，请更新设备或改选其他设备。
             </small>
           )}
           {disabledVision && (

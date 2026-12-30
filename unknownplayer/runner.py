@@ -102,6 +102,7 @@ class Runner:
             return
         if (
             not compatible(task, self.capabilities())
+            or task.get("feedback_source") != plan.get("feedback_source")
             or task.get("vision_policy", "full") != plan.get("vision_policy", "full")
             or task.get("allow_look", False) != plan.get("allow_look", False)
         ):

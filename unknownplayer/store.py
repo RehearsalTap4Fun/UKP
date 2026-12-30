@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import RLock
 
 from .schema import TEMPLATES, ExecutionSettings, Project, uid
-from .vision import available, compatible, limited
+from .vision import PERSONAL_FEEDBACK, available, compatible, limited
 
 
 class Conflict(Exception):
@@ -177,6 +177,7 @@ class Store:
                 if limited(stored):
                     permit = bool(
                         permit
+                        and task.get("feedback_source") == stored.get("feedback_source")
                         and frames == 1
                         and task.get("decision_view")
                         and dump(task["decision_view"])
@@ -415,6 +416,14 @@ class Store:
             if vision != "full" and not self.settings()["limited_vision_enabled"]:
                 raise Conflict("有限视野实验已关闭，请先启用再发布")
             raw.update(vision_policy=vision, allow_look=look)
+            if limited(raw) and policy == "feedback-v1":
+                # A missing marker on a published task means the earlier, calibrated
+                # personal-image check. Continuing a save must preserve that contract.
+                sources = {t.get("feedback_source") for t in previous.values()}
+                if previous and sources not in ({None}, {PERSONAL_FEEDBACK}):
+                    raise Conflict("续玩玩家的反馈版本不一致")
+                if not previous or sources == {PERSONAL_FEEDBACK}:
+                    raw["feedback_source"] = PERSONAL_FEEDBACK
             now = time.time()
             raw.update(created=now, build=project, owner="local", revision=1)
             self.put("plan", raw)
@@ -469,6 +478,9 @@ class Store:
                 if vision != "full":
                     task["required"].append(vision)
                     task["vision_seed"] = uid()
+                if raw.get("feedback_source"):
+                    task["feedback_source"] = raw["feedback_source"]
+                    task["required"].append(raw["feedback_source"])
                 if item.source:
                     self.inherit(previous[player["id"]], task)
                 self.put("task", task)

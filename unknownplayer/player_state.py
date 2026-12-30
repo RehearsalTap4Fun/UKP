@@ -4,7 +4,7 @@ import re
 from math import exp
 
 from .schema import FeedbackDecision, VisualFeedbackDecision
-from .vision import limited
+from .vision import limited, personal_feedback
 from .visual_feedback import compare_views
 
 
@@ -242,6 +242,7 @@ def apply_observation(task, action, event, *, prior_png=None, current_png=None):
     """Called only while preparing a receipt. A rejected input never reaches here."""
     seq = event["seq"]
     unsupported = False
+    personal = personal_feedback(task)
     if limited(task):
         prior, settled = _limited_input(task)
         # A narration is not proof of reading. At minimum, a precise number
@@ -250,8 +251,16 @@ def apply_observation(task, action, event, *, prior_png=None, current_png=None):
         claims = set(re.findall(numbers, action.memory))
         source = action.observation
         if isinstance(action, FeedbackDecision) and prior:
-            action = _check_progress(task, action, prior, event, prior_png, current_png)
-            event["gain"] = action.gain
+            if personal:
+                # This point belongs to the player's explanation of the prior
+                # input. It is never a fallback for the current action's target.
+                if isinstance(action, VisualFeedbackDecision):
+                    event["evidence_point"] = [action.evidence_x, action.evidence_y]
+            else:
+                action = _check_progress(
+                    task, action, prior, event, prior_png, current_png
+                )
+                event["gain"] = action.gain
             source += " " + action.prior_evidence
         unsupported = not claims.issubset(re.findall(numbers, source))
         if not prior:
@@ -259,6 +268,9 @@ def apply_observation(task, action, event, *, prior_png=None, current_png=None):
             if settled and isinstance(action, FeedbackDecision) and _positive(action):
                 # A repeated verdict has no pending input to reward a second time.
                 event["gain"] = "无"
+        elif personal:
+            if action.last_result in ("有效果", "没反应"):
+                event["response_to"] = prior["id"]
         elif action.issue in ("识别存疑", "执行异常"):
             event["last_result"] = "不确定"
         elif action.last_result in ("有效果", "没反应") and (
@@ -283,18 +295,18 @@ def apply_observation(task, action, event, *, prior_png=None, current_png=None):
         event["scene"] = action.scene
         event["recalled"] = sorted(visible)
         if prior:
-            certain = bool(
+            use_judgment = personal or bool(
                 action.prior_evidence.strip()
                 and action.issue not in ("识别存疑", "执行异常")
             )
             event["feedback"] = dict(
                 event=prior["seq"],
                 event_id=prior["id"],
-                result=action.prior_result if certain else "unknown",
+                result=action.prior_result if use_judgment else "unknown",
                 evidence=action.prior_evidence,
-                progress=action.progress if certain else "unknown",
+                progress=action.progress if use_judgment else "unknown",
             )
-            if limited(task) and certain and action.prior_result != "unknown":
+            if limited(task) and use_judgment and action.prior_result != "unknown":
                 event["response_to"] = prior["id"]
         if action.memory_used in visible:
             use = task.setdefault("recall_stats", {}).setdefault(

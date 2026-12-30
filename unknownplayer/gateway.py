@@ -25,7 +25,7 @@ from .schema import (
     can_end_early,
     uid,
 )
-from .vision import PERSONAL, limited
+from .vision import PERSONAL, limited, personal_feedback
 
 
 class Unavailable(Exception):
@@ -133,6 +133,8 @@ def player_context(t):
         context["can_look"] = bool(t.get("allow_look") and view.get("can_look"))
         for row, event in zip(context["recent"], recent):
             row.pop("changed", None)
+            if personal_feedback(t):
+                row.update(last_result=event.get("last_result"), gain=event.get("gain"))
             if event.get("seq", 0) < view.get("scene_start", len(t["events"]) + 1):
                 row.pop("x", None)
                 row.pop("y", None)
@@ -502,9 +504,11 @@ gain 只看当前画面新出现的收获。过关、抽到新角色、解锁新
 根据刚才的个人理解、当前感受与原来目标决定下一步。可以重试有价值的操作，连续无反馈时注意换方法或结束。scene 简短写当前场景。memory 只记录新线索、修正或未完目标，不重复抄历史。memory_status 取 hypothesis 猜测、supported 亲眼得到支持、questioned 原理解受到质疑、goal 未完目标。memory_revises 仅当新记忆修正旧条目时填旧记忆的 event 号，memory_used 填本次实际使用的记忆 event 号，没有都填 0。不要把自己尚未执行的意图当成经历。
 """
             if decision is VisualFeedbackDecision:
-                prompt += """再看后仍对照原操作。刚看清的细节可以单独记为新观察，不能仅凭清晰位置变了、提示闪动或背景动画就说操作有效。缺少可比依据时，last_result 填不确定，prior_result 和 progress 填 unknown，gain 填无，不把操作成功记为事实。
-evidence_x、evidence_y 填当前画面中支持上次判断的证据位置，使用 0~1 相对坐标，无依据时均填 0。它们只用于核对反馈，和本次操作或再看的 x、y 分开。
-"""
+                if personal_feedback(t):
+                    prompt += "再看后仍对照原操作，按你现在的理解报告反应、预期和收获。最近记录里的反馈是你当时的想法，可能看错，后面可以改主意。同一次收获只报一次。\n"
+                else:
+                    prompt += "再看后仍对照原操作。刚看清的细节可以单独记为新观察，不能仅凭清晰位置变了、提示闪动或背景动画就说操作有效。缺少可比依据时，last_result 填不确定，prior_result 和 progress 填 unknown，gain 填无，不把操作成功记为事实。\n"
+                prompt += "evidence_x、evidence_y 填当前画面中支持上次判断的证据位置，使用 0~1 相对坐标，无依据时均填 0。它们只用于核对反馈，和本次操作或再看的 x、y 分开。\n"
         if context.get("unsent_changes"):
             prompt += (
                 "unsent_changes 表示连续几次因画面变化未发送操作。只根据新画面重新决定，"

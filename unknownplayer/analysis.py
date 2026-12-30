@@ -307,7 +307,7 @@ def validate_report(t, report, root):
     )
     missing = [r["event"] for r in rows if r["review_status"] == "missing"]
     return {
-        **report,
+        **{k: v for k, v in report.items() if k != "feedback_checks"},
         "evidence": rows,
         "reviewed": [r["event"] for r in rows if r["review_status"] == "paired"],
         "scores": list(scores.values()),
@@ -453,6 +453,14 @@ def markdown(plan, tasks):
         "missing": "文件或回执缺失",
         "omitted": "未送审",
     }
+    status_text = {"new": "新出现", "existing": "原本就有", "unknown": "无法核对"}
+    reaction = {
+        "changed": "落点附近有变化",
+        "unchanged": "未见局部变化",
+        "unknown": "无法核对",
+    }
+    goal = {"met": "达成", "unmet": "未达成", "unknown": "未确认"}
+    cause = {"yes": "是", "no": "否", "unknown": "未确认"}
     results = {"met": "符合预期", "unmet": "预期落空", "unknown": "结果不明"}
     progress = {
         "closer": "更接近目标",
@@ -592,9 +600,19 @@ def markdown(plan, tasks):
         if not r:
             lines.append("尚无完整个人报告，未纳入评分。")
             continue
+        if "feedback_checks" in r:
+            lines.extend(
+                [
+                    "### 模型复盘",
+                    "",
+                    "操作反馈的研究核对另见行动日记。新出现只说明时间先后，达成预期和因果由研究者标记。",
+                    "",
+                ]
+            )
         lines.extend([safe(r["summary"]), "", safe(r["coverage"]), ""])
         reviewed = r.get("reviewed", [])
         coverage = {row["event"]: row for row in r.get("evidence", [])}
+        checks = {row["event"]: row for row in r.get("feedback_checks", [])}
         if coverage and all(
             row["review_status"] == "legacy" for row in coverage.values()
         ):
@@ -609,7 +627,10 @@ def markdown(plan, tasks):
                 ]
             )
         if task["mode"] == "target":
-            lines.extend(["目标达成" if r["goal_met"] else "目标尚未证实达成", ""])
+            judgment = "目标达成" if r["goal_met"] else "目标尚未证实达成"
+            if "feedback_checks" in r:
+                judgment = "模型对本段的判断 · " + judgment
+            lines.extend([judgment, ""])
         for s in r["scores"]:
             lines.append(
                 f"- {s['name']}　{s['score']}/5　{safe(s['reason'])}（#{s['event']}）"
@@ -687,6 +708,13 @@ def markdown(plan, tasks):
                 if e.get("memory_revises"):
                     note += f" · 修订 #{e['memory_revises']}"
                 lines.append(f"- {note}　{safe(e['memory'])}")
+            if check := checks.get(i):
+                detail = check.get("reason") or ("延迟出现" if check["delayed"] else "")
+                lines.append(
+                    f"- 研究核对 · #{check['observed']}　{status_text[check['status']]} "
+                    f"{detail}　界面反应 · {reaction[check['reaction']]}　"
+                    f"达成预期 · {goal[check['achievement']]}　由本次操作造成 · {cause[check['causation']]}"
+                )
             state = e.get("assessment") or assessment(task, i - 1)
             if state == "assessed":
                 following = feedback_event(task, i - 1)

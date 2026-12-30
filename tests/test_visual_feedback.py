@@ -48,7 +48,7 @@ def test_visible_status_light_switch_and_mismatched_personal_images():
     assert not visible_change(first, second, None, b, point)
 
 
-def test_refocusing_does_not_confirm_an_input_or_spend_its_only_verdict(tmp_path):
+def test_old_plan_refocusing_does_not_confirm_an_input_or_spend_its_verdict(tmp_path):
     # The map was there before the click. Reading it for the first time is useful,
     # but does not establish that the door opened.
     impression = response(
@@ -67,6 +67,7 @@ def test_refocusing_does_not_confirm_an_input_or_spend_its_only_verdict(tmp_path
             impression,
             response("wait", "没反应"),
         ],
+        old_feedback=True,
     )
     assert task["state"] == "done", task["message"]
     first, look, final = task["events"]
@@ -120,7 +121,10 @@ def banner(tmp_path, monkeypatch):
                 return True
 
         task, screen, model = run(
-            tmp_path, [response("click", "无"), *rows], adapter=Display
+            tmp_path,
+            [response("click", "无"), *rows],
+            adapter=Display,
+            old_feedback=True,
         )
         assert task["state"] == "done", task["message"]
         return task, screen, model
@@ -142,6 +146,40 @@ def banner_claim(**changes):
             **changes,
         }
     )
+
+
+@pytest.mark.parametrize("evidence", ["面板有通关提示", ""])
+def test_personal_judgment_survives_misreading_and_only_settles_once(
+    tmp_path, evidence
+):
+    # The screen never changed. The player believes a pre-existing sign is new.
+    claim = banner_claim(
+        kind="look",
+        gain="大进展",
+        prior_evidence=evidence,
+        memory="我已经通关",
+        memory_status="supported",
+    )
+    task, _, model = run(
+        tmp_path, [response("click", "无"), claim, banner_claim(kind="wait")]
+    )
+    first, look, repeated = task["events"]
+    assert look["feedback"]["result"] == "met"
+    assert look["feedback"]["progress"] == "closer"
+    assert look["last_result"] == "有效果" and look["gain"] == "大进展"
+    assert look["response_to"] == first["id"] and "response_to" not in repeated
+    assert "feedback_check" not in look and "look_transition" not in look
+    assert [c["points"] for row in ledger(task)["steps"] for c in row["changes"]] == [3]
+    context = model.contexts[-1]
+    assert context["previous"] is None
+    assert any(
+        m["text"] == "我已经通关" and m["status"] == "supported"
+        for m in context["memory"]
+    )
+    recent = context["recent"][-1]
+    assert recent["last_result"] == "有效果" and recent["gain"] == "大进展"
+    assert recent["feedback"]["result"] == "met"
+    assert "evidence_point" not in recent and "evidence_point" not in recent["feedback"]
 
 
 @pytest.mark.parametrize("looks", [1, 2])
@@ -341,6 +379,7 @@ def test_positive_feedback_needs_comparable_player_evidence(
         tmp_path,
         [*rows, claim, response("stop", "无")],
         adapter=Display,
+        old_feedback=True,
     )
     assert task["state"] == "done", task["message"]
     first, result = task["events"][0], task["events"][-2]

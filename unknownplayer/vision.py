@@ -13,9 +13,10 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageStat
 # These geometry, salience, scene and timing constants are experimental assumptions,
 # not estimates of eye movements. Change the version before changing published rules.
 VERSION = "limited-v1"
+PERSONAL_FEEDBACK = "personal-feedback-v1"
 LOOK_SECONDS = 0.33
 MAX_LOOKS = 2
-CAPABILITIES = frozenset({"web", VERSION})
+CAPABILITIES = frozenset({"web", VERSION, PERSONAL_FEEDBACK})
 FRAME = re.compile(r"[0-9]{4,}-(?:before|after|(?:before|view)-[0-9a-f]{16})\.png")
 PERSONAL = re.compile(r"[0-9]{4,}-view-[0-9a-f]{16}\.png")
 
@@ -24,8 +25,20 @@ def limited(task):
     return task.get("vision_policy", "full") == VERSION
 
 
+def personal_feedback(task):
+    return (
+        limited(task)
+        and task.get("player_policy") == "feedback-v1"
+        and task.get("feedback_source") == PERSONAL_FEEDBACK
+    )
+
+
 def compatible(task, capabilities):
     required = set(task.get("required", ["web"]))
+    if task.get("feedback_source") is not None and not personal_feedback(task):
+        return False
+    if personal_feedback(task) != (PERSONAL_FEEDBACK in required):
+        return False
     if limited(task):
         return (
             bool(task.get("vision_seed"))

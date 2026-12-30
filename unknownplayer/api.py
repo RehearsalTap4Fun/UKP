@@ -22,6 +22,7 @@ from .analysis import (
     segment_stats,
     validate_report,
 )
+from .feedback_review import Verdict, feedback_checks, save_verdict
 from .gateway import Subscription, Unavailable
 from .grouping import Groupings
 from .hub import Hub, relay_request
@@ -41,13 +42,23 @@ from .schema import (
     Record,
 )
 from .store import Conflict, Store, allowed, prevents_restart
-from .vision import FRAME, PERSONAL, available, limited, view_files, views
+from .vision import (
+    FRAME,
+    PERSONAL,
+    PERSONAL_FEEDBACK,
+    available,
+    limited,
+    personal_feedback,
+    view_files,
+    views,
+)
 from .worker import Worker
 
 TASK_FIELDS = {
     "id",
     "plan",
     "player_policy",
+    "feedback_source",
     "vision_policy",
     "allow_look",
     "project",
@@ -393,6 +404,7 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None, lan_port=
             supports_unlimited_time=True,
             supports_player_policy=True,
             supports_vision_policy=True,
+            personal_feedback_capability=PERSONAL_FEEDBACK,
             limited_vision_enabled=db.settings()["limited_vision_enabled"],
             max_parallel=db.parallel_limit(),
             parallel_ceiling=MAX_PLAYERS,
@@ -555,12 +567,33 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None, lan_port=
             raise HTTPException(404)
         return FileResponse(path, media_type="image/png")
 
+    def reported_task(key, task_id):
+        task = db.find("task", task_id)
+        if not task or task["plan"] != key or not task.get("report"):
+            raise HTTPException(404)
+        return task
+
+    @api.get("/v1/reports/{key}/feedback/{task_id}")
+    def feedback_review(key: Identity, task_id: Identity):
+        return feedback_checks(db, reported_task(key, task_id))
+
+    @api.post("/v1/reports/{key}/feedback/{task_id}")
+    def mark_feedback(key: Identity, task_id: Identity, verdict: Verdict):
+        return save_verdict(db, reported_task(key, task_id), verdict)
+
     @api.get("/v1/reports/{key}")
     async def get_report(key: Identity):
         plan = db.find("plan", key)
         if not plan:
             raise HTTPException(404)
-        tasks = [public(t) for t in db.tasks(key)]
+        tasks = []
+        for task in db.tasks(key):
+            row = public(task)
+            if row["report"] and personal_feedback(task):
+                row["report"]["feedback_checks"] = await asyncio.to_thread(
+                    feedback_checks, db, task
+                )
+            tasks.append(row)
         return {
             **comparison(tasks),
             "plan": plan,

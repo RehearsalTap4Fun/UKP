@@ -34,6 +34,9 @@ def test_old_device_skipped_on_initial_and_repeated_offer_and_receiver_checks(tm
         assert not hub.sync(row, Sync(**legacy))["tasks"]
         assert "视野" in db.get(t["id"])["message"]
         assert "limited-v1" in request["status"]["capabilities"]
+        prior = deepcopy(request)
+        prior["status"]["capabilities"] = ["web", "limited-v1"]
+        assert not hub.sync(row, Sync(**prior))["tasks"]
         answer = hub.sync(row, Sync(**request))
         assert [a["id"] for a in answer["tasks"]] == [t["id"]]
         assert not hub.sync(row, Sync(**legacy))["tasks"]
@@ -41,6 +44,10 @@ def test_old_device_skipped_on_initial_and_repeated_offer_and_receiver_checks(tm
         worker.apply(answer)
         assert not worker.db.tasks()
         worker.db.set_settings(ExecutionSettings(limited_vision_enabled=True))
+        wrong_plan = deepcopy(answer)
+        wrong_plan["tasks"][0].pop("feedback_source", None)
+        worker.apply(wrong_plan)
+        assert not worker.db.tasks()
         bad = deepcopy(answer)
         bad["tasks"][0]["required"].append("new-unsupported-protocol")
         worker.apply(bad)

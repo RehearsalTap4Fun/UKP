@@ -73,7 +73,14 @@ def test_one_task_each_frozen_independent_vision_no_automatic_groups(
     db = Store(tmp_path)
     assert len({t["vision_seed"] for t in db.tasks()}) == 10
     assert db.claim("old", {"web"}) is None
-    assert db.claim("new", {"web", "limited-v1"})["allow_look"]
+    old = db.claim("first-generation", {"web", "limited-v1"})
+    if behavior == "feedback-v1":
+        assert old is None
+        current = db.claim("current", {"web", "limited-v1", "personal-feedback-v1"})
+        assert current["feedback_source"] == "personal-feedback-v1"
+        assert current["allow_look"]
+    else:
+        assert old["allow_look"] and not old.get("feedback_source")
 
 
 def test_explicit_research_group_and_disable_only_new_limited_dispatch(tmp_path):
@@ -86,19 +93,24 @@ def test_explicit_research_group_and_disable_only_new_limited_dispatch(tmp_path)
     assert db.claim("new", {"web", "limited-v1"})["plan"] == a["id"]
     assert db.claim("other", {"web", "limited-v1"}) is None
     db.set_settings(ExecutionSettings(limited_vision_enabled=True))
-    t = db.claim("other", {"web", "limited-v1"})
+    t = db.claim("other", {"web", "limited-v1", "personal-feedback-v1"})
     assert t["plan"] == b["id"] and not t["allow_look"]
 
 
-def test_continuation_inherits_view_and_personal_evidence_but_not_old_focus(tmp_path):
+@pytest.mark.parametrize("old_feedback", [False, True])
+def test_continuation_inherits_view_and_personal_evidence_but_not_old_focus(
+    tmp_path, old_feedback
+):
     import asyncio
 
-    from test_vision_runtime import Screen, Script
+    from test_vision_runtime import Screen, Script, use_old_feedback
 
     from unknownplayer.worker import Worker
 
     db = Store(tmp_path)
     db.publish(plan(id="parent", steps=1, vision_policy="limited-v1"), "first")
+    if old_feedback:
+        use_old_feedback(db)
     asyncio.run(
         Worker(db, Script([dict(kind="look", x=0, y=0)]), adapter=Screen).tick()
     )
@@ -113,6 +125,8 @@ def test_continuation_inherits_view_and_personal_evidence_but_not_old_focus(tmp_
             db.publish(plan(source="parent", **overrides), "conflict")
     db.publish(plan(id="next", source="parent"), "continue")
     child = db.tasks("next")[0]
+    assert child.get("feedback_source") == parent.get("feedback_source")
+    assert ("personal-feedback-v1" in child["required"]) is not old_feedback
     assert child["vision_policy"] == "limited-v1" and child["allow_look"]
     name = parent["events"][0]["vision"]["file"]
     assert (tmp_path / "frames" / child["id"] / name).read_bytes() == (
