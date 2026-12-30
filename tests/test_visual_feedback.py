@@ -183,8 +183,10 @@ def test_look_verdict_is_final_even_when_the_next_decision_repeats_it(banner):
     assert settled["feedback"]["result"] == "met"
     assert model.contexts[-1]["previous"] is None
     assert "response_to" not in repeat and "feedback" not in repeat
-    # Looking itself never awards points. A repeated claim cannot cash it in.
-    assert not any(step["changes"] for step in ledger(task)["steps"])
+    # Credit the original click when its result first becomes clear, never twice.
+    assert [
+        (s["seq"], c["points"]) for s in ledger(task)["steps"] for c in s["changes"]
+    ] == [(settled["seq"], 1)]
 
 
 def test_inheriting_while_clicking_starts_a_new_feedback_opportunity(banner):

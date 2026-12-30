@@ -1,6 +1,7 @@
 import asyncio
 import time
 
+import pytest
 from test_runtime import Fake, page_server, start
 
 from unknownplayer.patience import budget, ledger, replay
@@ -60,6 +61,43 @@ def test_one_reward_over_several_screens_counts_once():
     gains = ["大进展", "大进展", "小进展", "无", "大进展"]
     events = [step(i, played=0, gain=x) for i, x in enumerate(gains, 1)]
     assert points(replay(events, 12)[0]) == [[3], [], [1], [], [3]]
+
+
+@pytest.mark.parametrize("looks", [0, 1, 2])
+@pytest.mark.parametrize(
+    "judgment, expected",
+    [
+        ({"gain": "大进展"}, [3]),
+        ({"gain": "小进展"}, [1]),
+        ({"issue": "游戏阻碍"}, [-2]),
+        ({"issue": "游戏阻碍", "last_result": "没反应"}, [-1, -2]),
+    ],
+)
+def test_first_settlement_credits_the_input_even_on_a_look(looks, judgment, expected):
+    def event(seq, kind, **fields):
+        return step(
+            seq,
+            id=f"e{seq}",
+            kind=kind,
+            input_sent=kind == "click",
+            player="p",
+            attempt=1,
+            vision={"file": "view.png"},
+            played=0,
+            **fields,
+        )
+
+    events = [event(1, "click")]
+    if looks == 2:
+        events.append(event(2, "look", last_result="不确定"))
+    events.append(
+        event(
+            len(events) + 1, "look" if looks else "wait", response_to="e1", **judgment
+        )
+    )
+    events.append(event(len(events) + 1, "look", response_to="e1", **judgment))
+    rows, _ = replay(events, 12)
+    assert points(rows) == [[]] * max(1, looks) + [expected, []]
 
 
 def test_ledger_compares_types_and_restarts_on_continuation():

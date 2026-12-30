@@ -45,14 +45,13 @@ def step_changes(events, start=0):
             charged = due
         if e.get("vision"):
             # Never settle a player's uncertainty using a different (full) picture.
-            if (
-                pending
+            settled = (
+                pending is not None
                 and e.get("response_to") == pending["id"]
-                and (
-                    e.get("player") == pending.get("player")
-                    and e.get("attempt") == pending.get("attempt")
-                )
-            ):
+                and e.get("player") == pending.get("player")
+                and e.get("attempt") == pending.get("attempt")
+            )
+            if settled:
                 now = e.get("last_result") == "没反应"
                 if now:
                     changes.append(
@@ -65,8 +64,9 @@ def step_changes(events, start=0):
                 pending = None
             if e.get("input_sent"):
                 pending = e
-            if e["kind"] == "look":
-                # Looking has a time cost, but isn't a second reward or obstacle.
+            if e["kind"] == "look" and not settled:
+                # A look only accounts for a gain or obstacle when it first
+                # settles the pending input. Time is always charged above.
                 yield e, changes
                 continue
         elif before:

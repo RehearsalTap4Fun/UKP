@@ -178,19 +178,31 @@ class Browser:
                     self.scene += 1
                 await self.surface.dispose()
             self.surface = await self.page.evaluate_handle("""() => {
+                const dialog = e=>e.matches('dialog,[role=dialog],[role=alertdialog],[aria-modal=true],[popover]');
                 const overlay = e=>['fixed','sticky'].includes(getComputedStyle(e).position)
-                    || e.matches('dialog,[aria-modal=true],[popover]');
+                    || dialog(e);
                 const visible = ()=>[...document.querySelectorAll('*')].filter(e=>
                     overlay(e) && e.getClientRects().length && getComputedStyle(e).visibility==='visible');
                 const initial = new Set(visible());
+                // Every overlay still guards input at its actual hit point. A badge
+                // blinking elsewhere must not reset focus or replenish looks.
+                const sceneLayer = e=>{
+                    if (dialog(e)) return true;
+                    const r = e.getBoundingClientRect();
+                    const w = Math.max(0, Math.min(innerWidth,r.right)-Math.max(0,r.left));
+                    const h = Math.max(0, Math.min(innerHeight,r.bottom)-Math.max(0,r.top));
+                    // A quarter of the viewport is an experimental size heuristic.
+                    return w*h >= innerWidth*innerHeight/4;
+                };
+                const layers = new Set([...initial].filter(sceneLayer));
                 const anchor = ()=>[location.href,scrollX,scrollY,innerWidth,innerHeight];
                 const start = anchor();
                 return point=>{
                     if (!anchor().every((value,i)=>value===start[i])) return false;
                     if (point) return document.hasFocus() &&
                         document.elementsFromPoint(...point).filter(overlay).every(e=>initial.has(e));
-                    const current = visible();
-                    return initial.size===current.length && current.every(e=>initial.has(e));
+                    const current = visible().filter(sceneLayer);
+                    return layers.size===current.length && current.every(e=>layers.has(e));
                 };
             }""")
         image = await self.page.screenshot(type="png", timeout=7000, caret="hide")

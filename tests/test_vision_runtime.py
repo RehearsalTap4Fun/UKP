@@ -226,6 +226,46 @@ def test_new_overlay_scroll_and_navigation_reset_focus_even_on_identical_pixels(
         asyncio.run(case(url))
 
 
+def test_blinking_hint_preserves_focus_and_budget_but_not_permission_to_click(tmp_path):
+    from unknownplayer.vision import MAX_LOOKS, Gaze
+
+    async def case(url):
+        db, published = start(tmp_path, url, vision_policy="limited-v1")
+        async with Browser(db, db.tasks(published["id"])[0]) as tab:
+            gaze = Gaze("hint", 50)
+            point = (0.12, 0.9)
+            allowed, focused = [], []
+            for i in range(12):
+                # Toggle between frames instead of relying on the host clock.
+                await tab.page.evaluate("hide => hint.hidden = hide", i % 2 == 0)
+                view = gaze.observe(await tab.frame(), tab.redactions, tab.scene)
+                if i in (1, 2):
+                    focused.append(view.continuous and view.contains(*point))
+                allowed.append(view.looks < MAX_LOOKS)
+                kind = "look" if allowed[-1] else "wait"
+                gaze.commit(view, {"kind": kind, "x": point[0], "y": point[1]})
+            assert allowed == [True, True] + [False] * 10
+            assert focused == [True, True]
+
+            # A small, transparent overlay can still intercept an actual input.
+            before = await tab.frame()
+            await tab.page.evaluate("shield.hidden = false")
+            assert not await tab.fresh(before, action(kind="click", x=0.5, y=0.5))
+            drag = action(kind="drag", x=0.1, y=0.1, end_x=0.5, end_y=0.5)
+            assert not await tab.fresh(before, drag)
+            await tab.frame()
+            initial = tab.scene
+            await tab.page.evaluate("shield.style.inset = '0'")
+            await tab.frame()
+            assert tab.scene != initial
+
+    with page_server(
+        "<div id=hint style='position:fixed;top:4px;left:4px;font-size:10px'>+1</div>"
+        "<div id=shield hidden style='position:fixed;inset:48%'></div>"
+    ) as url:
+        asyncio.run(case(url))
+
+
 def test_look_exactly_fits_the_last_third_of_a_second(tmp_path):
     db = Store(tmp_path)
     db.publish(plan(steps=2, vision_policy="limited-v1"), "p")
