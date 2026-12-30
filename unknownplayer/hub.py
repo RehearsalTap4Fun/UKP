@@ -21,6 +21,18 @@ from pydantic import BaseModel, ConfigDict, Field
 from .relay import SEND_LIMIT, Relay
 from .schema import Identity, Name, uid
 from .store import FINAL, Conflict, allowed
+from .vision import (
+    FRAME,
+    PERSONAL,
+    available,
+    compatible,
+    ellipse,
+    inside,
+    limited,
+    region_limit,
+    view_files,
+    views,
+)
 
 PROTOCOL = 1
 CODE_LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -29,7 +41,6 @@ CODE_TRIES = 5
 ONLINE_SECONDS = 20
 FRAME_LIMIT = 10_000_000
 BODY_LIMIT = 20_000_000
-FRAME = re.compile(r"\d{4,}-(before|after)\.png")
 PNG = b"\x89PNG\r\n\x1a\n"
 STATES = FINAL | {"queued", "running", "waiting", "paused", "blocked"}
 STATES |= {"pausing", "cancelling"}
@@ -59,6 +70,10 @@ REPORTED = {
     "skipped",
     "skipped_ms",
     "skipped_count",
+    "rejections",
+    "unused_views",
+    "decision_view",
+    "missing_views",
     "cutoff_ms",
     "provider",
     "model",
@@ -80,6 +95,7 @@ class Pairing(Loose):
 
 class DeviceStatus(Loose):
     provider: Literal["codex", "claude"]
+    capabilities: list[Identity] = Field(default_factory=lambda: ["web"], max_length=32)
     subscription: str = Field("", max_length=80)
     budget_usd: float | None = None
     spent_usd: float = 0
@@ -101,6 +117,89 @@ class Snapshot(Loose):
     ack: str = Field("", max_length=80)
 
 
+def check_views(task, row, folder):
+    """Do not let delayed syncs reassign the evidence of a committed decision."""
+    if not limited(task):
+        if any(views(row)):
+            raise HTTPException(422, "完整视野任务不接受个人视图")
+        return
+    w, h = task["build"]["width"], task["build"]["height"]
+    radii = ellipse((w, h), (0.5, 0.5))[2:]
+    limit = region_limit(task["player"]["reading"])
+    try:
+        seen = set()
+        for view in views(row):
+            name = view["file"]
+            if (
+                not PERSONAL.fullmatch(name)
+                or name in seen
+                or view["before"] != name.replace("-view-", "-before-")
+                or not name.endswith("-" + view["id"] + ".png")
+                or type(view["attempt"]) is not int
+                or view["attempt"] < 1
+                or not re.fullmatch("[0-9a-f]{64}", view["digest"])
+                or view["size"] != [w, h]
+                or not 1 <= len(view["regions"]) <= limit
+            ):
+                raise ValueError
+            seen.add(name)
+            for x, y, rx, ry in view["regions"]:
+                if not all(type(v) is int for v in (x, y, rx, ry)) or not (
+                    0 <= x < w and 0 <= y < h and (rx, ry) == radii
+                ):
+                    raise ValueError
+        for event in row["events"]:
+            v = event["vision"]
+            seq = event["seq"]
+            if (
+                v["id"] != event["id"]
+                or v["attempt"] != event["attempt"]
+                or v["file"] != f"{seq:04d}-view-{event['id']}.png"
+                or v["before"] != event["before"]
+                or event["after"] != f"{seq:04d}-after.png"
+                or event["player"] != task["player"]["id"]
+                or event["input_sent"]
+                is not (event["kind"] in ("click", "nickname", "drag", "scroll"))
+            ):
+                raise ValueError
+            if event["kind"] == "look" and not (task["allow_look"] and v["can_look"]):
+                raise ValueError
+            if event["kind"] in ("click", "nickname", "drag"):
+                clear = inside(v["size"], v["regions"], event["x"], event["y"])
+                if event["kind"] == "click":
+                    if event["outside_clear"] is not (not clear):
+                        raise ValueError
+                elif not clear or (
+                    event["kind"] == "drag"
+                    and not inside(
+                        v["size"], v["regions"], event["end_x"], event["end_y"]
+                    )
+                ):
+                    raise ValueError
+        if any(
+            r["vision"]["attempt"] != r["attempt"] for r in row.get("rejections", [])
+        ):
+            raise ValueError
+        names = view_files(row)
+        missing = set(row.get("missing_views", []))
+        if not missing.issubset(names):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        raise HTTPException(422, "个人视图与回执不匹配")
+    for field in ("events", "rejections", "unused_views"):
+        old = task.get(field, [])
+        if row.get(field, [])[: len(old)] != old:
+            raise HTTPException(409, "不能改写已提交的记录")
+    if any(not (folder / name).is_file() for name in names - missing):
+        raise HTTPException(409, "个人视图尚未传完")
+    if any(
+        not available(folder, {"vision": v})
+        for v in views(row)
+        if v["file"] not in missing
+    ):
+        raise HTTPException(409, "个人视图与回执不符")
+
+
 def digest(token):
     return sha256(token.encode("utf8")).hexdigest()
 
@@ -116,6 +215,22 @@ def checked(task):
     events = row.get("events")
     if row.get("state") not in STATES or not isinstance(events, list):
         raise ValueError("任务状态无效")
+    if not isinstance(row.get("rejections", []), list) or not isinstance(
+        row.get("unused_views", []), list
+    ):
+        raise ValueError("尝试记录无效")
+    for refusal in row.get("rejections", []):
+        if (
+            not isinstance(refusal, dict)
+            or type(refusal.get("decision")) is not int
+            or refusal.get("input_sent") is not False
+            or not isinstance(refusal.get("reason"), str)
+            or not all(
+                type(refusal.get(k)) in (float, int) and 0 <= refusal[k] <= 1
+                for k in ("x", "y")
+            )
+        ):
+            raise ValueError("拦截记录无效")
     for i, e in enumerate(events, 1):
         if not isinstance(e, dict) or e.get("seq") != i:
             raise ValueError("动作序号不连续")
@@ -210,7 +325,11 @@ class Hub:
                 self.db.put("task", t)
         self.status.pop(key, None)
 
-    def refusal(self, t, games):
+    def refusal(self, t, games, capabilities):
+        if limited(t) and not self.db.settings()["limited_vision_enabled"]:
+            return "有限视野实验已关闭，暂停派发"
+        if not compatible(t, capabilities):
+            return "设备不支持所需的视野或执行能力，请更新设备或另选设备"
         project = t["project"]
         if project in games:
             if games[project] != t["build"]["version"]:
@@ -233,6 +352,12 @@ class Hub:
                 if t.get("runner") == key and t["state"] not in FINAL:
                     # A lost reply leaves a task the device never heard of. Offer it again.
                     if t["id"] not in known:
+                        reason = self.refusal(t, item.games, item.status.capabilities)
+                        if reason:
+                            if t["message"] != reason:
+                                t["message"] = reason
+                                self.db.put("task", t)
+                            continue
                         offers.append(t)
                         free -= 1
                     elif t.get("command"):
@@ -248,7 +373,7 @@ class Hub:
                     or not allowed(t["build"])
                 ):
                     continue
-                reason = self.refusal(t, item.games)
+                reason = self.refusal(t, item.games, item.status.capabilities)
                 if reason:
                     if t["target"] == key and t["message"] != reason:
                         t["message"] = reason
@@ -290,6 +415,10 @@ class Hub:
                 return {"state": t["state"]}
             if len(row["events"]) < len(t["events"]):
                 raise HTTPException(409, "进度比工作台的记录旧")
+            check_views(t, row, self.db.root / "frames" / key)
+            for key_to_clear in ("decision_view", "skipped", "missing_views"):
+                if key_to_clear not in row:
+                    t.pop(key_to_clear, None)
             command = t.get("command")
             if command and command["id"] != item.ack and row["state"] not in FINAL:
                 for field in ("state", "message", "cause"):
@@ -316,6 +445,12 @@ class Hub:
             return
         folder = self.db.root / "frames" / t["id"]
         folder.mkdir(parents=True, exist_ok=True)
+        if name.count("-") > 1 and not limited(t):
+            raise HTTPException(422, "完整视野任务不接受个人视图")
+        if limited(t) and (folder / name).is_file():
+            if (folder / name).read_bytes() != data:
+                raise HTTPException(409, "不能覆盖已有视图")
+            return
         temp = folder / (name + ".new")
         temp.write_bytes(data)
         temp.replace(folder / name)

@@ -34,7 +34,7 @@ def step_changes(events, start=0):
     played = 0.0
     charged = 0
     silent = blocked = False
-    before = None
+    before = pending = None
     for e in events[start:]:
         changes = []
         # Runs recorded before play time was separated have no usable time of their own.
@@ -43,7 +43,33 @@ def step_changes(events, start=0):
         if due > charged:
             changes.append((charged - due, "时间"))
             charged = due
-        if before:
+        if e.get("vision"):
+            # Never settle a player's uncertainty using a different (full) picture.
+            if (
+                pending
+                and e.get("response_to") == pending["id"]
+                and (
+                    e.get("player") == pending.get("player")
+                    and e.get("attempt") == pending.get("attempt")
+                )
+            ):
+                now = e.get("last_result") == "没反应"
+                if now:
+                    changes.append(
+                        (
+                            -(NO_RESPONSE_AGAIN if silent else NO_RESPONSE),
+                            f"第 {pending['seq']} 步没反应",
+                        )
+                    )
+                silent = now
+                pending = None
+            if e.get("input_sent"):
+                pending = e
+            if e["kind"] == "look":
+                # Looking has a time cost, but isn't a second reward or obstacle.
+                yield e, changes
+                continue
+        elif before:
             now = unanswered(before, e)
             if now:
                 changes.append(

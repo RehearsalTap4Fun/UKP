@@ -25,6 +25,7 @@ import {
   terminal,
   limitText,
   policyName,
+  visionName,
   stepProgress,
   timeProgress,
 } from "./types";
@@ -77,10 +78,17 @@ export function Session({
   control,
 }: SessionProps) {
   const [idx, setIndex] = useState(focus);
-  const [side, frame] = useState<"before" | "after">("after");
+  const [side, frame] = useState<"before" | "after" | "personal" | "regions">(
+    "after",
+  );
+  const [extraIndex, pickExtra] = useState(0);
   const [expanded, full] = useState(false),
     [auto, play] = useState(false);
-  const [tab, choose] = useState(0);
+  const [tab, setTab] = useState(0);
+  function choose(value: number) {
+    if (tab === 3 && value !== 3) frame("after");
+    setTab(value);
+  }
   const [clock, tick] = useState(0);
   const [broken, fail] = useState("");
   const list = useRef<HTMLDivElement>(null);
@@ -88,14 +96,45 @@ export function Session({
     count = events.length,
     pos = idx < 0 ? count - 1 : Math.min(idx, count - 1),
     event = events[pos];
-  const live = idx === -1 && t.state === "running" && t.phase === "play";
+  const extras = [
+    ...(t.rejections ?? []),
+    ...(t.unused_views ?? []).map((v) => ({
+      ...v,
+      kind: "unused",
+      attempt: v.vision?.attempt,
+      reason:
+        "未形成有效回执。保留当次生成的个人视图，无法据此断言模型已收到。",
+    })),
+  ];
+  const extra = tab === 3 ? extras[extraIndex] : undefined;
+  const limited = t.vision_policy === "limited-v1";
+  const record = extra ?? event;
+  const vision = record?.vision;
+  const personal = side === "personal" || side === "regions";
+  const live =
+    !extra && idx === -1 && t.state === "running" && t.phase === "play";
   const name =
-    live && t.preview ? "live.png?at=" + clock : event?.[side] || t.preview;
+    live && t.preview
+      ? "live.png?at=" + clock
+      : personal
+        ? record?.view_status === "ready"
+          ? vision?.file
+          : null
+        : extra
+          ? vision?.before
+          : event?.[side] || t.preview;
   const url = name ? "/v1/frames/" + t.id + "/" + name : "";
+  const viewLabel =
+    record?.view_status === "pending"
+      ? "个人视图待补传"
+      : record?.view_status === "disabled"
+        ? "未启用有限视野"
+        : "个人视图缺失";
   const jump = (to: number) => {
     play(false);
     setIndex(to);
-    frame("after");
+    if (to === -1 || !personal) frame("after");
+    if (extra) choose(0);
   };
   useEffect(() => {
     if (live) {
@@ -127,13 +166,14 @@ export function Session({
     }
   }, [tab, pos]);
   const togglePlay = () => {
+    if (extra) choose(0);
     if (auto) {
       play(false);
       return;
     }
     if (pos >= count - 1) setIndex(0);
     play(true);
-    frame("after");
+    if (!personal) frame("after");
   };
   const p = t.player;
   const { running, queued } = activity(tasks);
@@ -146,11 +186,16 @@ export function Session({
           </span>
           <div>
             <h3>{plan.title}</h3>
-            <small>
-              {plan.mode === "natural" ? "自然游玩" : "指定目标"}　/　
-              {plan.depth}　/　{plan.players.length} 名玩家
-              {running + queued > 0 &&
-                ` · ${running} 人运行 · ${queued} 人排队`}
+            <small className="session-meta">
+              <span>{plan.mode === "natural" ? "自然游玩" : "指定目标"}</span>
+              <span>{plan.depth}</span>
+              <span>{plan.players.length} 名玩家</span>
+              <span>{visionName(t)}</span>
+              {running + queued > 0 && (
+                <span>
+                  {running} 人运行 · {queued} 人排队
+                </span>
+              )}
             </small>
           </div>
         </div>
@@ -168,7 +213,13 @@ export function Session({
           <div className="stagehead">
             <span className={"chip " + (live ? "active" : "")}>
               <i />
-              {live ? "实时画面" : "体验回放"}
+              {live
+                ? "实时画面"
+                : extra
+                  ? extra.kind === "unused"
+                    ? "未结算视图"
+                    : "拦截回放"
+                  : "体验回放"}
             </span>
             <small>
               {t.build.width} × {t.build.height}
@@ -188,10 +239,33 @@ export function Session({
               >
                 <img
                   src={url}
-                  alt={p.name + "的游戏画面"}
+                  alt={
+                    p.name +
+                    (personal && !live ? "的个人视图" : "的脱敏游戏画面")
+                  }
                   onError={() => fail(url)}
                 />
+                {!live && side === "regions" && vision && (
+                  <svg
+                    className="gaze-overlay"
+                    viewBox={`0 0 ${vision.size[0]} ${vision.size[1]}`}
+                    aria-label="本次清晰区边界"
+                  >
+                    {vision.regions.map(([cx, cy, rx, ry], i) => (
+                      <ellipse
+                        key={i}
+                        cx={cx}
+                        cy={cy}
+                        rx={rx}
+                        ry={ry}
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    ))}
+                  </svg>
+                )}
                 {!live &&
+                  !extra &&
+                  !personal &&
                   event &&
                   ["click", "nickname", "drag"].includes(event.kind) && (
                     <span
@@ -208,9 +282,13 @@ export function Session({
               <div className="noframe">
                 <ImageOff />
                 <p>
-                  {broken && url
-                    ? "关键帧未保存或已过期"
-                    : t.message || "等待执行端采集第一帧"}
+                  {personal && !live
+                    ? viewLabel
+                    : extra
+                      ? "该次尝试未保留画面"
+                      : broken && url
+                        ? "关键帧未保存或已过期"
+                        : t.message || "等待执行端采集第一帧"}
                 </p>
               </div>
             )}
@@ -257,28 +335,37 @@ export function Session({
             </div>
             <div className="stamp">
               <span>
-                {live && t.observed
-                  ? time(t.observed)
-                  : event
-                    ? time(event.time)
-                    : "等待采集"}
-                　{event && !live ? "第 " + event.seq + " 步" : ""}
+                {extra
+                  ? extra.kind === "unused"
+                    ? "无有效回执"
+                    : "第 " + extra.decision + " 次决策 · 未发送"
+                  : live && t.observed
+                    ? time(t.observed)
+                    : event
+                      ? time(event.time)
+                      : "等待采集"}
+                {event && !live && !extra ? " · 第 " + event.seq + " 步" : ""}
               </span>
               <div>
-                {event &&
-                  (["before", "after"] as const).map((s, i) => (
-                    <button
-                      key={s}
-                      className={s === side && !live ? "on" : ""}
-                      onClick={() => {
-                        setIndex(pos);
-                        frame(s);
-                        play(false);
-                      }}
-                    >
-                      {i ? "操作后" : "操作前"}
-                    </button>
-                  ))}
+                {(event || extra) &&
+                  (["before", "after", "personal", "regions"] as const).map(
+                    (s, i) =>
+                      (i >= 2 && !limited) ||
+                      (extra && (s === "after" || !vision)) ? null : (
+                        <button
+                          key={s}
+                          className={s === side && !live ? "on" : ""}
+                          aria-pressed={s === side && !live}
+                          onClick={() => {
+                            setIndex(pos);
+                            frame(s);
+                            play(false);
+                          }}
+                        >
+                          {["操作前", "操作后", "玩家视图", "清晰范围"][i]}
+                        </button>
+                      ),
+                  )}
                 {t.state === "running" && (
                   <button className={live ? "on" : ""} onClick={() => jump(-1)}>
                     实时
@@ -348,6 +435,20 @@ export function Session({
             <button className={tab === 1 ? "on" : ""} onClick={() => choose(1)}>
               玩家记忆
             </button>
+            {!!extras.length && (
+              <button
+                className={tab === 3 ? "on" : ""}
+                onClick={() => {
+                  choose(3);
+                  play(false);
+                  pickExtra(0);
+                  frame(limited ? "personal" : "before");
+                }}
+              >
+                {t.unused_views?.length ? "其他尝试" : "拦截记录"}{" "}
+                <em>{extras.length}</em>
+              </button>
+            )}
             <button className={tab === 2 ? "on" : ""} onClick={() => choose(2)}>
               任务信息
             </button>
@@ -369,6 +470,20 @@ export function Session({
                       <small>{duration(e.elapsed)}</small>
                     </div>
                     <p>{e.reason}</p>
+                    {e.kind === "look" && (
+                      <small className="purple">
+                        再看一眼 · {e.played?.toFixed(2)} 秒 · 无输入
+                      </small>
+                    )}
+                    {e.outside_clear && (
+                      <small className="purple">
+                        落点未看清 · 已按原坐标点击
+                      </small>
+                    )}
+                    {e.view_status === "pending" && (
+                      <small>个人视图待补传</small>
+                    )}
+                    {e.view_status === "missing" && <small>个人视图缺失</small>}
                     {i === pos && (
                       <div className="explain">
                         <b>所见</b>
@@ -435,6 +550,40 @@ export function Session({
                   </div>
                 </button>
               ))}
+            {tab === 3 &&
+              extras.map((r, i) => (
+                <button
+                  className={"step " + (i === extraIndex ? "current" : "")}
+                  key={r.vision?.file ?? r.decision}
+                  onClick={() => {
+                    pickExtra(i);
+                    frame(limited ? "personal" : "before");
+                    play(false);
+                  }}
+                >
+                  <span className="stepnum">{r.decision ?? "—"}</span>
+                  <div className="grow">
+                    <b>
+                      {r.kind === "unused"
+                        ? "未结算视图"
+                        : ((
+                            {
+                              click: "点按",
+                              drag: "拖拽",
+                              nickname: "昵称输入",
+                              look: "再看",
+                              scroll: "滚动",
+                            } as Record<string, string>
+                          )[r.kind] ?? "操作") + " · 未发送"}
+                    </b>
+                    <p>{r.reason}</p>
+                    <small>
+                      {r.decision && <>第 {r.decision} 次决策 · </>}执行尝试{" "}
+                      {r.attempt} · 不计入实际输入
+                    </small>
+                  </div>
+                </button>
+              ))}
             {tab < 2 && !count && (
               <div className="muted pad">
                 暂无记录。启动体验后，会在这里显示操作与游戏反馈。
@@ -445,6 +594,8 @@ export function Session({
                 {Object.entries({
                   游戏版本: t.build.name + " / " + t.build.version,
                   玩家策略: policyName(t.player_policy),
+                  视觉感知: visionName(t),
+                  决策记录: `${t.segment?.decisions ?? count} 次决策 · ${t.segment?.looks ?? 0} 次再看 · ${t.segment?.skipped_count ?? 0} 次拦截`,
                   研究问题: plan.question || "自由观察",
                   玩家可见目标: plan.mode === "target" ? plan.goal : "自然探索",
                   运行上限: limitText(t.minutes, t.max_steps),

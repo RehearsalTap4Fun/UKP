@@ -27,10 +27,22 @@ export type Project = {
   revision: number;
 };
 export type PlayerPolicy = "classic" | "feedback-v1";
+export type VisionPolicy = "full" | "limited-v1";
+export const visionName = (plan: {
+  vision_policy?: VisionPolicy;
+  allow_look?: boolean;
+}) =>
+  plan.vision_policy === "limited-v1"
+    ? plan.allow_look === false
+      ? "有限视野 · 关闭再看"
+      : "有限视野 · 可再看"
+    : "完整视野";
 export const policyName = (policy?: PlayerPolicy) =>
   policy === "feedback-v1" ? "反馈与记忆增强" : "经典策略";
 export type Plan = {
   player_policy?: PlayerPolicy;
+  vision_policy?: VisionPolicy;
+  allow_look?: boolean;
   id: string;
   title: string;
   project: string;
@@ -58,6 +70,15 @@ type Timing = Record<
   number | null
 >;
 type Segment = {
+  decisions?: number;
+  looks?: number;
+  first_click?: {
+    seq: number;
+    x: number;
+    y: number;
+    outside_clear?: boolean | null;
+  } | null;
+  first_intent_point?: { x: number; y: number } | null;
   feedback?: {
     opportunities: number;
     assessed: number;
@@ -86,7 +107,33 @@ export type EvidenceRow = {
   files_present: boolean;
   review_status: "legacy" | "paired" | "partial" | "omitted" | "missing";
 };
-export type EventRow = {
+export type ViewStatus =
+  | "ready"
+  | "pending"
+  | "missing"
+  | "disabled"
+  | "waiting";
+export type DecisionFrame = {
+  decision?: number;
+  view_status?: ViewStatus;
+  vision?: {
+    attempt: number;
+    before: string;
+    file: string;
+    size: [number, number];
+    regions: [number, number, number, number][];
+  };
+};
+export type Rejected = DecisionFrame & {
+  kind: string;
+  reason: string;
+  attempt: number;
+  x: number;
+  y: number;
+  end_x?: number;
+  end_y?: number;
+};
+export type EventRow = DecisionFrame & {
   id: string;
   seq: number;
   time: number;
@@ -109,6 +156,8 @@ export type EventRow = {
   end_x: number;
   end_y: number;
   changed: boolean;
+  played?: number;
+  outside_clear?: boolean;
   scene?: string;
   requested_kind?: string;
   forced_continue?: boolean;
@@ -117,6 +166,7 @@ export type EventRow = {
   exit_intent?: boolean;
   timing_ms?: Timing;
   assessment?:
+    | "not_applicable"
     | "assessed"
     | "unassessed_terminal"
     | "discontinuous"
@@ -176,6 +226,11 @@ export type Patience = {
 };
 export type Task = {
   player_policy?: PlayerPolicy;
+  vision_policy?: VisionPolicy;
+  allow_look?: boolean;
+  view_status?: ViewStatus;
+  rejections?: Rejected[];
+  unused_views?: DecisionFrame[];
   segment?: Segment;
   id: string;
   plan: string;
@@ -232,10 +287,18 @@ export type Compare = {
     entries: (Score & { player: string; task: string })[];
   }[];
   intentions: number;
+  first_clicks?: {
+    inside: number;
+    outside: number;
+    none: number;
+    unknown: number;
+    full: number;
+  };
   observed?: number;
   findings: (Finding & { player: string; task: string })[];
 };
 export type Device = {
+  capabilities?: string[];
   id: string;
   name: string;
   online: boolean;
@@ -287,6 +350,8 @@ export type State = {
   devices?: Device[];
   relay_waiting?: number;
   supports_player_policy?: boolean;
+  supports_vision_policy?: boolean;
+  limited_vision_enabled?: boolean;
   supports_unlimited_time?: boolean;
   max_parallel?: number;
   parallel_ceiling?: number;
@@ -366,7 +431,9 @@ export const timeProgress = (t: Task) =>
   duration(t.seconds) +
   (t.minutes === null ? " · 不限时" : " / " + t.minutes + " 分钟");
 export const stepProgress = (t: Task) =>
-  t.events.length + (t.max_steps === null ? "" : " / " + t.max_steps) + " 步";
+  (t.segment?.decisions ?? segmentSteps(t)) +
+  (t.max_steps === null ? "" : " / " + t.max_steps) +
+  " 次决策";
 export const limitText = (
   minutes: number | null | "profile",
   steps: number | null,
@@ -377,7 +444,7 @@ export const limitText = (
       ? "不限时"
       : "最长 " + minutes + " 分钟") +
   " · " +
-  (steps === null ? "不限步数" : "最多 " + steps + " 步");
+  (steps === null ? "不限决策次数" : "最多 " + steps + " 次决策");
 // crypto.randomUUID is missing on a plain HTTP page opened from another computer.
 export const id = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(6)), (v) =>

@@ -9,6 +9,7 @@ import {
   Plan,
   elsewhere,
   PlayerPolicy,
+  VisionPolicy,
   duration,
   activity,
 } from "./types";
@@ -53,12 +54,12 @@ function PlanLimit({
     <div className="plan-limit">
       <div className="limit-heading">
         <label htmlFor={name}>
-          {time ? "每人最长时间（分钟）" : "每人最多动作数"}
+          {time ? "每人最长时间（分钟）" : "每人最多决策次数"}
         </label>
         <label className="safe">
           <input
             type="checkbox"
-            aria-label={time ? "时间不限" : "动作数不限"}
+            aria-label={time ? "时间不限" : "决策次数不限"}
             checked={limit.unlimited}
             onChange={(e) =>
               onChange({ ...limit, unlimited: e.target.checked })
@@ -275,6 +276,48 @@ export function ProviderSettings({
   );
 }
 
+export function VisionSettings({
+  s,
+  refresh,
+}: {
+  s: State;
+  refresh: () => Promise<void>;
+}) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  if (!s.supports_vision_policy) return null;
+  const enabled = s.limited_vision_enabled !== false;
+  async function toggle() {
+    setSaving(true);
+    setError("");
+    try {
+      await api("settings", { limited_vision_enabled: !enabled });
+      await refresh();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <section className="card pad parallel-settings">
+      <header>
+        <h2>有限视野实验</h2>
+        <small>{enabled ? "可选用" : "已停止派发"}</small>
+      </header>
+      <div className="row">
+        <button className="outline" disabled={saving} onClick={toggle}>
+          {enabled ? "停止派发有限视野任务" : "允许派发有限视野任务"}
+        </button>
+        {error && <small role="alert">{error}</small>}
+      </div>
+      <small>
+        新计划默认完整视野。停止派发后，有限视野任务保留原设置，已开始的体验可以继续，排队任务等重新启用。
+      </small>
+    </section>
+  );
+}
+
 export function CreatePlan({
   s,
   project,
@@ -299,6 +342,15 @@ export function CreatePlan({
   const chosen = devices.find((d) => d.id === place);
   const [policy, setPolicy] = useState<PlayerPolicy>("feedback-v1");
   const playerPolicy = resume ? (copy?.player_policy ?? "classic") : policy;
+  const [vision, setVision] = useState<VisionPolicy>("full");
+  const visionPolicy = resume ? (copy?.vision_policy ?? "full") : vision;
+  const limited = visionPolicy === "limited-v1";
+  const incompatible =
+    limited &&
+    !resume &&
+    chosen?.online &&
+    !chosen.capabilities?.includes("limited-v1");
+  const disabledVision = limited && s.limited_vision_enabled === false;
   const [timeLimit, setTimeLimit] = useState({
     unlimited: copy?.unlimited_time ?? false,
     value: String(copy?.minutes ?? ""),
@@ -336,6 +388,8 @@ export function CreatePlan({
         title: d.get("name"),
         source: resume ? copy?.id : null,
         player_policy: s.supports_player_policy ? playerPolicy : undefined,
+        vision_policy: s.supports_vision_policy ? visionPolicy : undefined,
+        allow_look: resume ? copy?.allow_look : undefined,
         device: resume || place === "local" ? undefined : place,
         unlimited_time: !resume && timeLimit.unlimited ? true : undefined,
         minutes: d.get("minutes") ? Number(d.get("minutes")) : null,
@@ -487,26 +541,66 @@ export function CreatePlan({
               </select>
             </label>
           </div>
-          {s.supports_player_policy && (
-            <label>
-              玩家策略
-              <select
-                aria-label="玩家策略"
-                disabled={resume}
-                value={playerPolicy}
-                onChange={(e) => setPolicy(e.target.value as PlayerPolicy)}
-              >
-                <option value="feedback-v1">反馈与记忆增强</option>
-                <option value="classic">经典策略</option>
-              </select>
-              <small>
-                {resume
-                  ? "原档续玩沿用发布时的策略与个人记忆。"
-                  : playerPolicy === "feedback-v1"
-                    ? "玩家会在下一步核对预期，记住线索，也可以修正自己的理解。"
-                    : "保留原来的行动方式，按固定间隔提取历史记忆。"}
-              </small>
-            </label>
+          <div className="pair">
+            {s.supports_player_policy && (
+              <label>
+                玩家策略
+                <select
+                  aria-label="玩家策略"
+                  disabled={resume}
+                  value={playerPolicy}
+                  onChange={(e) => setPolicy(e.target.value as PlayerPolicy)}
+                >
+                  <option value="feedback-v1">反馈与记忆增强</option>
+                  <option value="classic">经典策略</option>
+                </select>
+                <small>
+                  {resume
+                    ? "原档续玩沿用发布时的策略与个人记忆。"
+                    : playerPolicy === "feedback-v1"
+                      ? "玩家会在下一步核对预期，记住线索，也可以修正自己的理解。"
+                      : "保留原来的行动方式，按固定间隔提取历史记忆。"}
+                </small>
+              </label>
+            )}
+            {s.supports_vision_policy && (
+              <label>
+                视觉感知
+                <select
+                  aria-label="视觉感知"
+                  disabled={resume}
+                  value={visionPolicy}
+                  onChange={(e) => setVision(e.target.value as VisionPolicy)}
+                >
+                  <option value="full">完整视野</option>
+                  <option
+                    value="limited-v1"
+                    disabled={s.limited_vision_enabled === false}
+                  >
+                    有限视野（实验）
+                  </option>
+                </select>
+                <small>
+                  {resume
+                    ? "续玩保留原视野和再看设置，重新观察当前画面。"
+                    : s.limited_vision_enabled === false
+                      ? "有限视野已停止派发。"
+                      : limited
+                        ? "周边模糊。可主动再看，每次用 1 次决策，暂计 0.33 秒。"
+                        : "玩家看到完整脱敏画面。每人只试玩一次。"}
+                </small>
+              </label>
+            )}
+          </div>
+          {incompatible && (
+            <small className="danger" role="alert">
+              所选设备未声明支持有限视野，请更新设备或改选其他设备。
+            </small>
+          )}
+          {disabledVision && (
+            <small className="danger" role="alert">
+              请在设置中恢复有限视野派发后再发布。
+            </small>
           )}
           {mode === "target" && (
             <label>
@@ -550,10 +644,14 @@ export function CreatePlan({
                 {!timeLimit.unlimited
                   ? "时间留空时按各自档案时长，填写后取两者中较短的时间。"
                   : !stepLimit.unlimited
-                    ? "不受档案时长限制，达到动作数上限时自动结束。"
+                    ? "不受档案时长限制，达到决策次数上限时自动结束。"
                     : mode === "target"
                       ? "即使未达成目标，AI 玩家也可自主结束。你也可以在工作台取消任务。"
-                      : "AI 玩家可自主结束体验，你也可以在工作台取消任务。"}
+                      : "AI 玩家可自主结束体验，你也可以在工作台取消任务。"}{" "}
+                被拦截的操作消耗一次决策，不计实际输入。
+                {timeLimit.unlimited &&
+                  stepLimit.unlimited &&
+                  "两项均不限时，连续三次被拦截将暂停。"}
               </small>
               {needsRestart && (
                 <small className="danger" role="alert">
@@ -575,7 +673,14 @@ export function CreatePlan({
         </div>
         <Footer
           close={close}
-          disabled={!ok || busy || !choices.length || needsRestart}
+          disabled={
+            !ok ||
+            busy ||
+            !choices.length ||
+            needsRestart ||
+            disabledVision ||
+            incompatible
+          }
           submit="开始体验"
         />
       </form>

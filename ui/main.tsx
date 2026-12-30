@@ -39,6 +39,7 @@ import {
   limitText,
   placeName,
   policyName,
+  visionName,
   providerName,
   stepProgress,
   timeProgress,
@@ -46,6 +47,7 @@ import {
 import { Avatar, Badge, Controls, Dialog, Empty } from "./common";
 import {
   CreatePlan,
+  VisionSettings,
   EditPlayer,
   EditProject,
   ParallelSettings,
@@ -448,7 +450,8 @@ function App() {
                           {v.mode === "natural"
                             ? "自然游玩"
                             : "目标 · " + v.goal}
-                          　/　{v.depth}　/　{policyName(v.player_policy)}　/
+                          　/　{v.depth}　/　{policyName(v.player_policy)}　/　
+                          {visionName(v)}　/
                           {v.source && "原档续玩 · "}
                           {limitText(
                             v.unlimited_time ? null : (v.minutes ?? "profile"),
@@ -582,6 +585,7 @@ function App() {
             <>
               <ProviderSettings s={s} refresh={refresh} />
               <ParallelSettings s={s} refresh={refresh} />
+              <VisionSettings s={s} refresh={refresh} />
               <DeviceSettings s={s} refresh={refresh} />
               <section className="card pad">
                 <header>

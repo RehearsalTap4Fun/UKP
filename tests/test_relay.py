@@ -19,7 +19,13 @@ def say(topic="报告", text="请看", **more):
 
 
 @pytest.fixture
-def two(tmp_path):
+def mac_center(monkeypatch):
+    # The paired Windows device should have a distinct name on every test host.
+    monkeypatch.setattr(relay, "own_name", lambda: "Mac")
+
+
+@pytest.fixture
+def two(tmp_path, mac_center):
     db = Store(tmp_path / "center")
     db.put("device", dict(id="win", name="Windows", token="x", created=0))
     db.db.commit()
@@ -95,6 +101,16 @@ def test_recipients_and_names(two):
     assert two.send(CENTER, say(to="用户"))["to"] == USER
 
 
+def test_device_named_like_the_center_has_a_distinct_address(tmp_path):
+    db = Store(tmp_path / "center")
+    name = relay.own_name()
+    db.put("device", dict(id="abcd1234", name=name, token="x", created=0))
+    db.db.commit()
+    channel = Relay(db)
+    assert channel.send(CENTER, say(to=f"{name}（abcd）"))["to"] == "abcd1234"
+    assert channel.send("abcd1234", say(to=name))["to"] == CENTER
+
+
 def test_attachments_are_private_to_both_ends_and_cannot_escape(two):
     def attached(name, data=b"x"):
         return dict(name=name, data=base64.b64encode(data))
@@ -113,7 +129,7 @@ def test_attachments_are_private_to_both_ends_and_cannot_escape(two):
         two.send(CENTER, say(files=[dict(name="a", data="不是编码")]))
 
 
-def test_only_paired_devices_reach_the_channel(tmp_path):
+def test_only_paired_devices_reach_the_channel(tmp_path, mac_center):
     hub = Hub(Store(tmp_path / "center"))
     with served(hub) as url:
         for link in (Link(url), Link(url, "wrong")):

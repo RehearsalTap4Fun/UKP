@@ -19,6 +19,7 @@ import {
   segmentSteps,
   segmentTime,
   policyName,
+  visionName,
 } from "./types";
 import { PlayerFeedback, SegmentDetails, evidenceText } from "./evidence";
 import { Avatar, Badge, Empty } from "./common";
@@ -106,7 +107,7 @@ export function Reports({
                 : plan.mode === "natural"
                   ? "自然游玩"
                   : "指定目标"}{" "}
-              · {policyName(plan.player_policy)} ·{" "}
+              · {policyName(plan.player_policy)} · {visionName(plan)} ·{" "}
               {active
                 ? active.player.name +
                   " · " +
@@ -295,6 +296,17 @@ export function Reports({
                   " 份报告没有本段回执，已排除。"}
               仅描述本次 AI 样本，不能外推至真实留存。
             </p>
+            {plan.vision_policy === "limited-v1" && c.first_clicks && (
+              <p>
+                已完成报告按每人本段首次实际点击统计，清晰区内{" "}
+                {c.first_clicks.inside} 人，区外 {c.first_clicks.outside}{" "}
+                人，无点击 {c.first_clicks.none} 人。
+                {!!c.first_clicks.unknown && (
+                  <>另有 {c.first_clicks.unknown} 人位置未知。</>
+                )}
+                拦截和再看不算点击。
+              </p>
+            )}
             {ordered.map((t) => (
               <button className="personrow" key={t.id} onClick={() => pick(t)}>
                 <Avatar p={t.player} />
