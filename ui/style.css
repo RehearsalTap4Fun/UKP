@@ -2121,3 +2121,84 @@ dd {
 .device .dot {
   flex: none;
 }
+.relay-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 28px;
+}
+.relay-bar span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.relay-bar button {
+  margin-left: auto;
+}
+.relay {
+  margin-bottom: 14px;
+}
+.relay-log {
+  max-height: 42vh;
+  overflow: auto;
+  padding: 18px 22px;
+}
+.relay-log article {
+  max-width: 760px;
+  margin-bottom: 14px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: #f6f7fb;
+}
+.relay-log .mine {
+  margin-left: auto;
+  background: #f0edff;
+}
+.relay-log header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+.relay-log p {
+  margin: 6px 0;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.relay-empty {
+  padding: 34px 22px;
+  color: var(--muted);
+}
+.relay form {
+  display: grid;
+  gap: 10px;
+  padding: 16px 22px;
+  border-top: 1px solid var(--line);
+}
+.relay form > input,
+.relay form textarea,
+.relay form select {
+  padding: 10px 12px;
+  border: 1px solid #dde0ea;
+  border-radius: 10px;
+  background: white;
+}
+.relay form textarea {
+  resize: vertical;
+}
+.relay form footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+.relay form label {
+  display: inline-flex;
+  white-space: nowrap;
+  align-items: center;
+  gap: 8px;
+}
+.relay form footer .primary {
+  margin-left: auto;
+}

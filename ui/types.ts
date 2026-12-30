@@ -260,11 +260,32 @@ export type Membership = {
   center?: string;
   connected?: boolean | null;
 } & Partial<Device>;
+export type RelayMessage = {
+  id: string;
+  seq: number;
+  time: number;
+  sender: string;
+  sender_name: string;
+  to: string;
+  to_name: string;
+  topic: string;
+  text: string;
+  kind: "ask" | "note" | "done";
+  commit: string;
+  files: { name: string; size: number }[];
+};
+export type RelayView = {
+  paused: boolean;
+  waiting: string[];
+  messages: RelayMessage[];
+  parties: { id: string; name: string; listening: boolean; read: number }[];
+};
 export type State = {
   membership?: Membership | null;
   local?: boolean;
   lan?: Lan;
   devices?: Device[];
+  relay_waiting?: number;
   supports_player_policy?: boolean;
   supports_unlimited_time?: boolean;
   max_parallel?: number;

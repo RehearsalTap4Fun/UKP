@@ -18,9 +18,10 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .analysis import assessment, comparison, markdown, segment_stats, validate_report
 from .gateway import Subscription, Unavailable
 from .grouping import Groupings
-from .hub import Hub
+from .hub import Hub, relay_request
 from .lan import MARK, Lan
 from .patience import ledger
+from .relay import CENTER, USER, Outgoing
 from .runner import Membership
 from .schema import (
     DIMENSIONS,
@@ -152,6 +153,10 @@ class Join(Record):
     provider: Literal["codex", "claude"]
     budget_usd: float | None = Field(None, gt=0, le=1000)
     max_parallel: int = Field(1, ge=1, le=MAX_PLAYERS)
+
+
+class Pause(Record):
+    paused: bool
 
 
 class Description(Record):
@@ -329,6 +334,7 @@ def create_app(
             local=here,
             lan=lan.status(),
             devices=hub.devices(),
+            relay_waiting=len(hub.relay.waiting()),
             projects=db.projects(),
             players=db.all("player"),
             audits={p["id"]: db.recent_audit(p["id"]) for p in db.projects()},
@@ -392,6 +398,32 @@ def create_app(
     async def remove_device(key: Identity):
         hub.remove(key)
         return {"devices": hub.devices()}
+
+    @api.get("/v1/relay")
+    async def relay():
+        return hub.relay.view()
+
+    @api.post("/v1/relay/send")
+    async def relay_send(item: Outgoing):
+        return hub.relay.send(USER, item)
+
+    @api.post("/v1/relay/pause")
+    async def relay_pause(change: Pause):
+        hub.relay.pause(change.paused)
+        return hub.relay.view()
+
+    @api.get("/v1/relay/files/{key}/{name}")
+    async def relay_file(key: Identity, name: str):
+        # Always a download: an attachment is never opened as a page of this site.
+        return FileResponse(
+            hub.relay.file(USER, key, name),
+            media_type="application/octet-stream",
+            filename=name,
+        )
+
+    @api.post("/v1/relay/agent/{verb}")
+    async def relay_agent(verb: str, request: Request):
+        return await relay_request(hub.relay, CENTER, verb, request)
 
     @api.post("/v1/subscription")
     async def check():

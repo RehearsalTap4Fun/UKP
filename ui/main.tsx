@@ -14,6 +14,7 @@ import {
   Gamepad2,
   LayoutDashboard,
   Menu,
+  MessagesSquare,
   Monitor,
   PenLine,
   Plus,
@@ -52,6 +53,7 @@ import {
 } from "./forms";
 import { Session } from "./session";
 import { Reports } from "./reports";
+import { Relay } from "./relay";
 import { DeviceSettings, invitation, JoinDialog, Login } from "./devices";
 import "./style.css";
 
@@ -61,8 +63,9 @@ const nav = [
   ["玩家档案", Users],
   ["体验报告", BarChart3],
   ["项目设置", Settings2],
+  ["协作", MessagesSquare],
 ] as const;
-const views = ["studio", "plans", "players", "reports", "settings"];
+const views = ["studio", "plans", "players", "reports", "settings", "relay"];
 function App() {
   const [invite, join] = useState(invitation);
   const [s, store] = useState<State>();
@@ -280,6 +283,7 @@ function App() {
               <Icon />
               {name}
               {n === 1 && running > 0 && <em>{running}</em>}
+              {n === 5 && !!s.relay_waiting && <em>{s.relay_waiting}</em>}
             </button>
           ))}
         </nav>
@@ -374,7 +378,7 @@ function App() {
                   <Plus />
                   新建项目
                 </button>
-              ) : (
+              ) : view === 5 ? null : (
                 <button className="primary" onClick={() => newPlan()}>
                   <Plus />
                   新建计划
@@ -573,6 +577,7 @@ function App() {
             ) : (
               empty
             ))}
+          {view === 5 && <Relay />}
           {view === 4 && (
             <>
               <ProviderSettings s={s} refresh={refresh} />

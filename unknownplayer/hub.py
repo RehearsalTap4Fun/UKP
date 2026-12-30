@@ -18,6 +18,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from .relay import SEND_LIMIT, Relay
 from .schema import Identity, Name, uid
 from .store import FINAL, Conflict, allowed
 
@@ -133,6 +134,7 @@ class Hub:
     def __init__(self, db, on_final=None):
         self.db = db
         self.on_final = on_final
+        self.relay = Relay(db)
         self.code = None
         # Only what the page shows. A restart relearns it from the next call.
         self.status = {}
@@ -319,6 +321,15 @@ class Hub:
         temp.replace(folder / name)
 
 
+async def relay_request(relay, party, verb, request):
+    """A malformed request is refused, whichever port it came in on."""
+    try:
+        data = json.loads(await body(request, SEND_LIMIT))
+        return relay.agent(party, verb, data if isinstance(data, dict) else {})
+    except ValueError:
+        raise HTTPException(422, "请求内容无效")
+
+
 async def body(request, limit):
     data = bytearray()
     async for part in request.stream():
@@ -358,6 +369,11 @@ def create_hub_app(hub):
     async def leave(request: Request):
         hub.remove(hub.authorize(request)["id"])
         return {"ok": True}
+
+    @app.post("/v1/device/relay/{verb}")
+    async def relay(verb: str, request: Request):
+        device = hub.authorize(request)
+        return await relay_request(hub.relay, device["id"], verb, request)
 
     @app.put("/v1/device/tasks/{key}")
     async def snapshot(key: Identity, request: Request):

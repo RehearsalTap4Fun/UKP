@@ -37,11 +37,11 @@ class Refused(Exception):
 
 
 class Link:
-    def __init__(self, center, token=""):
+    def __init__(self, center, token="", base="/v1/device/"):
         parts = urlsplit(center)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError("工作台地址应类似 http://192.0.2.10:18738")
-        self.parts, self.token = parts, token
+        self.parts, self.token, self.base = parts, token, base
 
     def call(self, method, path, data):
         # Connect directly, with no system proxy or redirects to leak the token to.
@@ -50,8 +50,10 @@ class Link:
         if not isinstance(data, bytes):
             data = json.dumps(data, ensure_ascii=False).encode("utf8")
         try:
-            headers = {"Authorization": "Bearer " + self.token} if self.token else {}
-            conn.request(method, "/v1/device/" + path, data, headers)
+            headers = {"X-Workbench": "local"}
+            if self.token:
+                headers["Authorization"] = "Bearer " + self.token
+            conn.request(method, self.base + path, data, headers)
             response = conn.getresponse()
             answer = json.loads(response.read())
         except (HTTPException, ValueError) as exc:
