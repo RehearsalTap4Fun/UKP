@@ -316,6 +316,47 @@ def test_click_through_toast_does_not_reset_a_look_but_modal_still_does(tmp_path
         asyncio.run(case(url))
 
 
+@pytest.mark.parametrize("policy", ["full", "limited-v1"])
+def test_inner_scroll_only_invalidates_an_input_that_hits_the_scroller(
+    tmp_path, policy
+):
+    async def case(url):
+        db, published = start(tmp_path, url, vision_policy=policy)
+        async with Browser(db, db.tasks(published["id"])[0]) as tab:
+            before = await tab.frame()
+            # Identical controls slide into place. Pixel comparison alone would
+            # allow the wrong row. The button in the lower half never moved.
+            await tab.page.evaluate("pane.scrollTop=50")
+            await tab.page.wait_for_function("window.didScroll")
+            other = action(kind="click", x=0.5, y=0.7)
+            assert await tab.fresh(before, other)
+            assert not await tab.fresh(before, action(kind="click", x=0.2, y=0.05))
+            assert not await tab.fresh(
+                before, action(kind="drag", x=0.5, y=0.7, end_x=0.2, end_y=0.05)
+            )
+            # A redraw can replace the scrolled list with identical HTML
+            # before the decision returns. Its old hit area is still stale.
+            await tab.page.evaluate("pane.replaceWith(pane.cloneNode(true))")
+            assert not await tab.fresh(before, action(kind="click", x=0.2, y=0.05))
+            assert await tab.fresh(before, other)
+            await tab.frame()
+            assert tab.scroll_regions == [[0, 0, 220, 100]]
+            stable = await tab.frame()
+            assert not tab.scroll_regions
+            assert await tab.fresh(stable, action(kind="click", x=0.2, y=0.05))
+            await tab.page.evaluate("window.scrollTo(0,40)")
+            await tab.page.wait_for_function("window.scrollY===40")
+            assert not await tab.fresh(stable, other)
+
+    with page_server(
+        "<style>body{margin:0;height:200vh}#pane button{width:180px!important;height:50px!important;display:block}</style>"
+        "<div id=pane style='position:absolute;left:0;top:0;width:220px;height:100px;overflow:auto'>"
+        + "<button><span>领取</span></button>" * 6
+        + "</div><script>pane.onscroll=()=>window.didScroll=true</script>"
+    ) as url:
+        asyncio.run(case(url))
+
+
 def test_look_exactly_fits_the_last_third_of_a_second(tmp_path):
     db = Store(tmp_path)
     db.publish(plan(steps=2, vision_policy="limited-v1"), "p")

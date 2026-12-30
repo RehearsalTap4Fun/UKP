@@ -141,7 +141,7 @@ function ReviewRow({
               <p>
                 {row.status === "existing"
                   ? "这条线索在操作前已经存在，不能据此确认成功或归因。"
-                  : "核实物品、数量和来源后再标记。自动增长或同时发生的变化可能与操作无关。"}
+                  : "核实物品、数量和来源后再标记。自动增长或弹窗关闭后露出的旧内容也可能显示为「新出现」。"}
               </p>
               <div className="review-controls">
                 <label>

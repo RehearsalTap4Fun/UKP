@@ -117,6 +117,92 @@ def test_report_compares_the_original_input_with_the_observed_location(
         assert "feedback_checks" not in task["report"]
 
 
+@pytest.mark.parametrize(
+    "area, reaction, status",
+    [
+        ([0, 0, 80, 80], "changed", "new"),
+        ([150, 380, 300, 450], "unknown", "new"),
+        ([150, 120, 300, 180], "changed", "unknown"),
+        ([0, 0, 440, 820], "unknown", "unknown"),
+    ],
+)
+@pytest.mark.parametrize("when", ["after", "look", "observation"])
+def test_local_scroll_alignment_is_separate_for_control_and_evidence(
+    tmp_path, area, reaction, status, when
+):
+    class Scrolling(Reward):
+        case = "delayed"
+        calls = 0
+
+        async def frame(self, observe=True):
+            self.calls += 1
+            # before/after click, before/after look, then before final assessment.
+            moved = self.calls == {"after": 2, "look": 4, "observation": 5}[when]
+            self.scroll_regions = [area] if moved else []
+            if moved:
+                self.layout += 1
+            return await super().frame(observe)
+
+    rows = [
+        response("click", "无", x=0.5, y=0.5),
+        response("look", "不确定", x=0.5, y=0.18),
+        banner_claim(),
+        response("stop", "无"),
+    ]
+    task, _, _ = run(tmp_path, rows, adapter=Scrolling)
+    with client_for(tmp_path) as c:
+        check = report(c, task)[0]
+        assert check["reaction"] == reaction and check["status"] == status
+        assert check["delayed"] is (status == "new")
+        assert "scroll_regions" not in c.get("/v1/state").text
+        assert "scroll_regions" not in c.get("/v1/reports/" + task["plan"]).text
+
+
+def test_scrolling_one_list_does_not_invalidate_a_stationary_result(tmp_path):
+    class ListScroll(Reward):
+        async def frame(self, observe=True):
+            self.scroll_regions = []
+            if self.sent and not self.layout:
+                self.layout = 1
+                self.scroll_regions = [[150, 380, 300, 450]]
+            return await super().frame(observe)
+
+    task, _, _ = run(
+        tmp_path,
+        [
+            response("scroll", "无", x=0.5, y=0.5),
+            banner_claim(),
+            response("stop", "无"),
+        ],
+        adapter=ListScroll,
+    )
+    with client_for(tmp_path) as c:
+        check = report(c, task)[0]
+    assert check["reaction"] == "unknown" and check["status"] == "new"
+
+
+@pytest.mark.parametrize("movement", ["gap", "invalid", "missing", "unrelated-scroll"])
+def test_unverified_movements_never_make_an_old_clue_look_new(tmp_path, movement):
+    task = play(tmp_path, "new")
+    original, observation, _ = task["events"]
+    after = original["frame_record"]["after"]
+    after["layout"] = 2 if movement == "gap" else 1
+    observation["frame_record"]["before"]["layout"] = after["layout"]
+    if movement != "missing":
+        after["scroll_regions"] = (
+            [[0, 0, 80, 80]] if movement != "invalid" else [[80, 80, 0, 0]]
+        )
+    if movement == "unrelated-scroll":
+        original["kind"] = "scroll"
+    db = Store(tmp_path)
+    with db.tx():
+        db.put("task", task)
+    db.db.close()
+    with client_for(tmp_path) as c:
+        check = report(c, task)[0]
+    assert check["status"] == check["reaction"] == "unknown"
+
+
 def test_changing_focus_alone_cannot_change_review_or_player_history(tmp_path):
     task = play(tmp_path, "new")
     original = deepcopy(task)

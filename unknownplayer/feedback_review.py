@@ -91,6 +91,47 @@ def classify(before, current):
     return "new" if signal(ImageChops.darker(added, structure)) else "unknown"
 
 
+def moved_regions(task, original, observation):
+    """Include movements during intervening looks, never after the next input."""
+    previous = original["frame_record"]["before"]["layout"]
+    if type(previous) is not int:
+        return None
+    records = [original["frame_record"]["after"]]
+    for event in task["events"][original["seq"] : observation["seq"] - 1]:
+        records.extend(event["frame_record"][side] for side in ("before", "after"))
+    records.append(observation["frame_record"]["before"])
+    areas = []
+    for record in records:
+        current = record["layout"]
+        if type(current) is not int:
+            return None
+        if current == previous:
+            continue
+        # Page changes, old records and missing intervals cannot be localized.
+        regions = record.get("scroll_regions")
+        if current != previous + 1 or not regions:
+            return None
+        for left, top, right, bottom in regions:
+            if not (
+                0 <= left < right <= task["build"]["width"]
+                and 0 <= top < bottom <= task["build"]["height"]
+            ):
+                return None
+            areas.append((left, top, right, bottom))
+        previous = current
+    if original["kind"] == "scroll":
+        # A canvas may scroll without dispatching a DOM event. Only localize
+        # an explicit scroll when its own panel actually reported the movement.
+        x = original["x"] * task["build"]["width"]
+        y = original["y"] * task["build"]["height"]
+        if not any(
+            left <= x < right and top <= y < bottom
+            for left, top, right, bottom in areas
+        ):
+            return None
+    return areas
+
+
 def inspect(task, folder, original, observation):
     row = {
         "event": original["seq"],
@@ -107,16 +148,14 @@ def inspect(task, folder, original, observation):
         records = [e["frame_record"][side] for e, side in entries]
         build = task["build"]
         size = w, h = build["width"], build["height"]
-        layouts = [r["layout"] for r in records]
-        if original["kind"] == "scroll" or any(
-            type(v) is not int or v != layouts[0] for v in layouts
-        ):
+        moved = moved_regions(task, original, observation)
+        if moved is None:
             row["reason"] = "滚动、换页或画面位置无法对齐"
             return row
         before, after, current = [capture(folder, e, side, size) for e, side in entries]
         masks = [(x * w, y * h, u * w, v * h) for x, y, u, v in build.get("masks", ())]
         masks.extend(mask for r in records for mask in r["masks"])
-        control = window((original["x"], original["y"]), size, masks)
+        control = window((original["x"], original["y"]), size, masks + moved)
         if control:
             changed = any(
                 signal(difference(before.crop(control), img.crop(control)))
@@ -136,6 +175,9 @@ def inspect(task, folder, original, observation):
         box = window(point, size, masks)
         if not box:
             row["reason"] = "依据位置无效或被遮罩覆盖"
+            return row
+        if moved and not window(point, size, moved):
+            row["reason"] = "依据所在区域发生滚动，无法对齐"
             return row
         a, b, c = [img.crop(box) for img in (before, after, current)]
         row["point"] = point

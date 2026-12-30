@@ -22,11 +22,14 @@ log = logging.getLogger(__name__)
 
 def frame_record(tab, data):
     """Bind a redacted capture to its layout without recording page contents or URLs."""
-    return {
+    record = {
         "digest": sha256(data).hexdigest(),
         "layout": getattr(tab, "layout", None),
         "masks": list(getattr(tab, "redactions", ())),
     }
+    if regions := getattr(tab, "scroll_regions", None):
+        record["scroll_regions"] = list(regions)
+    return record
 
 
 class Worker:

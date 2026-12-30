@@ -6,6 +6,8 @@ constants follow DXTS (Apache-2.0): five glances of 0.33 s, then 1.35 s to decid
 and one point for every 15 s.
 """
 
+from .vision import personal_feedback
+
 THINK_SECONDS = 3.0
 SECONDS_PER_POINT = 15
 NO_RESPONSE = 1
@@ -29,12 +31,13 @@ def unanswered(before, event):
     return verdict == "没反应"
 
 
-def step_changes(events, start=0):
+def step_changes(events, start=0, *, per_input=False):
     """Yield (event, [(points, reason)]). Judgements made at a step concern the one before."""
     played = 0.0
     charged = 0
     silent = blocked = False
     before = pending = None
+    credited = 0
     for e in events[start:]:
         changes = []
         # Runs recorded before play time was separated have no usable time of their own.
@@ -43,14 +46,32 @@ def step_changes(events, start=0):
         if due > charged:
             changes.append((charged - due, "时间"))
             charged = due
+        gain = GAINS.get(e.get("gain"), 0)
+        award = None
+        unresolved_look = False
         if e.get("vision"):
             # Never settle a player's uncertainty using a different (full) picture.
-            settled = (
+            same_input = (
                 pending is not None
-                and e.get("response_to") == pending["id"]
                 and e.get("player") == pending.get("player")
                 and e.get("attempt") == pending.get("attempt")
             )
+            settled = same_input and e.get("response_to") == pending["id"]
+            feedback = e.get("feedback")
+            if per_input and (feedback or e.get("response_to")):
+                # A gain can be visible before the outcome is clear. Credit the
+                # highest level reported for this input, including provisional
+                # looks and waits. A new click can also finish the prior input.
+                if (
+                    same_input
+                    and feedback
+                    and feedback.get("event_id") == pending["id"]
+                    and feedback.get("event") == pending["seq"]
+                    and gain > credited
+                ):
+                    award = gain - credited, e["gain"]
+                    credited = gain
+                gain = 0
             if settled:
                 now = e.get("last_result") == "没反应"
                 if now:
@@ -64,11 +85,8 @@ def step_changes(events, start=0):
                 pending = None
             if e.get("input_sent"):
                 pending = e
-            if e["kind"] == "look" and not settled:
-                # A look only accounts for a gain or obstacle when it first
-                # settles the pending input. Time is always charged above.
-                yield e, changes
-                continue
+                credited = 0
+            unresolved_look = e["kind"] == "look" and not settled
         elif before:
             now = unanswered(before, e)
             if now:
@@ -76,22 +94,25 @@ def step_changes(events, start=0):
                     (-(NO_RESPONSE_AGAIN if silent else NO_RESPONSE), "上一步没反应")
                 )
             silent = now
-        now = e.get("issue") == "游戏阻碍"
-        if now and not blocked:
-            changes.append((-BLOCKED, "觉得被卡住"))
-        blocked = now
-        gain = GAINS.get(e.get("gain"))
-        # One reward often takes several screens, like the heroes of a ten-pull.
-        if gain and not (before and before.get("gain") == e["gain"]):
-            changes.append((gain, e["gain"]))
-        before = e
+        if not unresolved_look:
+            now = e.get("issue") == "游戏阻碍"
+            if now and not blocked:
+                changes.append((-BLOCKED, "觉得被卡住"))
+            blocked = now
+            # Keep the consecutive-screen rule for older plans and independent gains.
+            if gain and not (before and before.get("gain") == e["gain"]):
+                award = gain, e["gain"]
+            before = e
+        # Deduct before awarding, since replay caps patience after each change.
+        if award:
+            changes.append(award)
         yield e, changes
 
 
-def replay(events, points, start=0):
+def replay(events, points, start=0, *, per_input=False):
     """Return (left after each step, first step where it ran out or None)."""
     left, leave, rows = points, None, []
-    for e, changes in step_changes(events, start):
+    for e, changes in step_changes(events, start, per_input=per_input):
         for change, _ in changes:
             left = min(points, left + change)
         # What follows running out is kept for comparison, but patience doesn't revive.
@@ -111,14 +132,18 @@ def replay(events, points, start=0):
 def ledger(task):
     events, start = task["events"], task.get("prior_steps") or 0
     points = budget(task["player"]["patience"])
-    rows, leave = replay(events, points, start)
+    per_input = personal_feedback(task)
+    rows, leave = replay(events, points, start, per_input=per_input)
     return dict(
         max=points,
         left=rows[-1]["left"] if rows else points,
         leave=leave,
         steps=rows,
         others=[
-            dict(name=name, leave=replay(events, budget(value), start)[1])
+            dict(
+                name=name,
+                leave=replay(events, budget(value), start, per_input=per_input)[1],
+            )
             for name, value in TYPES.items()
         ],
     )

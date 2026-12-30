@@ -70,6 +70,7 @@ class Browser:
         self.w, self.h = self.build["width"], self.build["height"]
         self.scene = 0
         self.layout = 0
+        self.scroll_regions = []
         self.redactions = []
         self.state = db.root / "sessions" / (t["id"] + ".json")
         self.state.parent.mkdir(exist_ok=True)
@@ -172,12 +173,15 @@ class Browser:
         if observe:
             if getattr(self, "surface", None):
                 try:
-                    same_layout, continuous = await self.surface.evaluate(
+                    scrolls, continuous = await self.surface.evaluate(
                         "test=>[test('layout'),test()]"
                     )
                 except Error:  # the page (and its JS context) was replaced
-                    same_layout = continuous = False
-                if not same_layout:
+                    scrolls, continuous = None, False
+                # None marks a global discontinuity. Rectangles describe only
+                # inner panels that moved since the previous observed frame.
+                self.scroll_regions = scrolls or []
+                if scrolls is None or scrolls:
                     self.layout += 1
                 if not continuous:
                     self.scene += 1
@@ -203,20 +207,50 @@ class Browser:
                 const layers = new Set([...initial].filter(sceneLayer));
                 const anchor = ()=>[location.href,scrollX,scrollY,innerWidth,innerHeight];
                 const start = anchor();
-                let moved = false;
-                const onScroll = ()=>{moved=true;};
-                document.addEventListener('scroll', onScroll, {capture:true,once:true});
+                let pageMoved = false;
+                const scrollers = new Map();
+                const onScroll = ({target})=>{
+                    if (!(target instanceof Element) || target===document.scrollingElement) {
+                        pageMoved = true;
+                        return;
+                    }
+                    // Remember the container even if it scrolls back or another
+                    // panel scrolls later. Keep element identities in the browser.
+                    const r = target.getBoundingClientRect();
+                    const box = [Math.max(0,r.left), Math.max(0,r.top),
+                        Math.min(innerWidth,r.right), Math.min(innerHeight,r.bottom)];
+                    if (box[0]>=box[2] || box[1]>=box[3]) return;
+                    const prior = scrollers.get(target);
+                    scrollers.set(target, prior ? [
+                        Math.min(prior[0],box[0]), Math.min(prior[1],box[1]),
+                        Math.max(prior[2],box[2]), Math.max(prior[3],box[3])
+                    ] : box);
+                };
+                document.addEventListener('scroll', onScroll, true);
                 return point=>{
                     const aligned = anchor().every((value,i)=>value===start[i]);
                     if (point==='layout') {
                         document.removeEventListener('scroll', onScroll, true);
-                        return aligned && !moved;
+                        return aligned && !pageMoved ? [...scrollers.values()] : null;
                     }
-                    // Inner scrolling invalidates a comparison or pending input.
-                    // It must not replenish looks on an otherwise stable page.
-                    if (!aligned || (point && moved)) return false;
-                    if (point) return document.hasFocus() &&
-                        document.elementsFromPoint(...point).every(hit=>{
+                    if (!aligned) return false;
+                    if (point) {
+                        const target = document.elementFromPoint(...point);
+                        if (pageMoved || !target || !document.hasFocus()) return false;
+                        // A log elsewhere may advance while the model thinks.
+                        // An identical button in a scrolled list may now be a different row.
+                        const [x,y] = point;
+                        for (const [panel,[left,top,right,bottom]] of scrollers) {
+                            if (panel.contains(target)) return false;
+                            // A redraw may replace or move the original container.
+                            // Only protect its former hit area in that case.
+                            if (left<=x && x<right && top<=y && y<bottom) {
+                                const r = panel.getBoundingClientRect();
+                                if (!panel.isConnected || x<r.left || x>=r.right ||
+                                    y<r.top || y>=r.bottom) return false;
+                            }
+                        }
+                        return document.elementsFromPoint(...point).every(hit=>{
                             // A click-through wrapper can still have interactive
                             // children. It won't itself appear in elementsFromPoint.
                             for (let e=hit; e; e=e.parentElement) {
@@ -224,6 +258,7 @@ class Browser:
                             }
                             return true;
                         });
+                    }
                     const current = visible().filter(sceneLayer);
                     return layers.size===current.length && current.every(e=>layers.has(e));
                 };
