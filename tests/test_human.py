@@ -325,14 +325,29 @@ def test_comparison_takes_only_people_new_to_this_build(tmp_path):
     with db.tx():
         for row in rows:
             db.put("human", row)
-        db.put("task", task)
-        db.put("task", {**task, "id": "u", "plan": "q", "state": "running"})
-        db.put("task", {**task, "id": "w", "plan": "r", "parent": "t"})
+        moved = {**build, "revision": 3}
+        batches = dict(
+            p=[{}],
+            q=[{}, {"state": "paused"}],
+            r=[{"parent": "t"}],
+            s=[{"build": moved}],
+            t=[{"events": [dict(kind="click", revision=1)]}],
+        )
+        for plan, changes in batches.items():
+            db.put("plan", dict(id=plan, project="g", build=build))
+            for i, change in enumerate(changes):
+                db.put("task", {**task, "id": f"{plan}{i}", "plan": plan, **change})
     result = Humans(db).against("p", "tune")
     assert result["blocked"] == [] and result["horizon"] == 240
     assert result["human"]["people"] == 1
-    assert result["human"]["excluded"] == {"insider": 2}
-    for plan, why in (("q", "没玩完"), ("r", "从头"), ("none", "没有")):
+    assert result["human"]["excluded"] == {"insider": 2, "earlier": 1}
+    for plan, why in (
+        ("q", "全部玩完"),
+        ("r", "从头"),
+        ("s", "换过"),
+        ("t", "换过"),
+        ("none", "没有"),
+    ):
         with pytest.raises(Conflict, match=why):
             Humans(db).against(plan, "tune")
     db.db.close()
@@ -347,3 +362,18 @@ def test_comparison_takes_only_people_new_to_this_build(tmp_path):
         empty = c.get("/v1/human/compare/p?group=check").json()
         assert empty["blocked"] == ["empty_group"]
         assert c.get("/v1/human/compare/q").status_code == 409
+
+
+def test_reuse_across_groups_is_caught_even_on_an_older_build(tmp_path):
+    db = Store(tmp_path)
+    row = dict(person="甲", project="g", insider=False, state="done")
+    with db.tx():
+        for i, group in ((1, "tune"), (2, "check")):
+            db.put(
+                "human",
+                {**row, "id": str(i), "group": group, "started": i}
+                | {"version": "v", "revision": i},
+            )
+    with pytest.raises(Conflict, match="两种用途"):
+        Humans(db).newcomers("g", "v", 2)
+    db.db.close()

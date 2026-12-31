@@ -28,7 +28,7 @@ const names: Record<string, [string, string]> = {
   miss: ["疑似落空", "点在不能点的地方"],
 };
 const reasons: Record<string, string> = {
-  few_people: "每边至少要 8 人",
+  few_people: "不到 8 人，只能查出很大的差距",
   few_exits: "主动离开的人太少",
   missing_majority: "读不出的记录太多",
   common_controls: "双方共同点过的按钮太少",
@@ -43,6 +43,7 @@ const reasons: Record<string, string> = {
 const left: Record<string, string> = {
   group: "另一种用途",
   insider: "了解游戏",
+  earlier: "玩过旧版本",
   duplicate: "重复试玩",
   interrupted: "意外中断",
   invalid_time: "时间记录有误",
@@ -79,7 +80,7 @@ export function Fidelity({
         !plan.source &&
         plan.build?.version === project.version &&
         batch.some((t) => t.state === "done") &&
-        !batch.some((t) => ["queued", "running", "waiting"].includes(t.state))
+        batch.every((t) => ["done", "cancelled", "failed"].includes(t.state))
       );
     })
     .sort((a, b) => b.created - a.created);

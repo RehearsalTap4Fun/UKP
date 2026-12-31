@@ -17,7 +17,7 @@ from pydantic import Field
 from .fidelity import compare
 from .gateway import Unavailable
 from .schema import Identity, Name, Record, uid
-from .store import Conflict, allowed
+from .store import FINAL, Conflict, allowed
 from .web import TARGET, Browser, change
 
 SETTLE_SECONDS = 0.9  # the same wait as Browser.send before judging a change
@@ -312,36 +312,54 @@ class Humans:
         ]
 
     def newcomers(self, project, version, revision):
-        """People whose first ever session was on this build. Others already know it."""
+        """People whose first ever session was on this build, and how many others."""
         rows = sorted(
             (r for r in self.db.all("human") if r["project"] == project),
             key=lambda r: r["started"],
         )
-        first, insiders = {}, {r["person"] for r in rows if r["insider"]}
+        first, groups = {}, {}
+        insiders = {r["person"] for r in rows if r["insider"]}
         for r in rows:
             first.setdefault(r["person"], (r["version"], r["revision"]))
+            groups.setdefault(r["person"], set()).add(r["group"])
+        # Checked over every build: tuning on someone's old session counts too.
+        if any(len(g) > 1 for g in groups.values()):
+            raise Conflict("同一个代号用在了两种用途里，请先删掉其中一种的记录")
+        build = (version, revision)
+        here = [r for r in rows if (r["version"], r["revision"]) == build]
+        earlier = {r["person"] for r in here if first[r["person"]] != build}
         return [
             {**r, "insider": r["person"] in insiders}
-            for r in rows
-            if r["state"] not in ("opening", "playing")
-            and first[r["person"]] == (r["version"], r["revision"]) == (version, revision)
-        ]
+            for r in here
+            if r["person"] not in earlier and r["state"] not in ("opening", "playing")
+        ], len(earlier)
 
     def against(self, plan, group):
         """How far the players of one plan are from the people who played its build."""
         tasks = self.db.tasks(plan)
-        if not tasks:
+        planned = self.db.find("plan", plan)
+        if not tasks or not planned:
             raise Conflict("没有这批 AI 玩家")
         if any(t.get("parent") or t["mode"] != "natural" for t in tasks):
             raise Conflict("只能比较从头开始、自然游玩的任务")
-        if any(t["state"] in ("queued", "running", "waiting") for t in tasks):
-            raise Conflict("这批 AI 玩家还没玩完")
-        build = tasks[0]["build"]
-        people = self.newcomers(
-            tasks[0]["project"], build["version"], build["revision"]
-        )
+        # Early finishers aren't a fair sample: the slow ones may play differently.
+        if any(t["state"] not in FINAL for t in tasks):
+            raise Conflict("这批 AI 玩家还没全部玩完")
+        # Resuming after an edit to the project moves a task to the new revision.
+        build = planned["build"]
+        same = (build["version"], build["revision"])
+        if any(
+            (t["build"]["version"], t["build"]["revision"]) != same
+            or any(e.get("revision", same[1]) != same[1] for e in t["events"])
+            for t in tasks
+        ):
+            raise Conflict("这批 AI 玩家中途换过项目版本，不能比较")
+        people, earlier = self.newcomers(planned["project"], *same)
         # Both open the game in an empty browser, so both start from nothing.
-        return compare(people, tasks, group=group, same_start=True)
+        result = compare(people, tasks, group=group, same_start=True)
+        if earlier:
+            result["human"]["excluded"]["earlier"] = earlier
+        return result
 
     def start(self, item, headless=False):
         if self.busy:
