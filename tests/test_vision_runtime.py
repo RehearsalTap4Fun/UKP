@@ -13,7 +13,7 @@ from unknownplayer.gateway import Unavailable, player_context
 from unknownplayer.patience import ledger
 from unknownplayer.schema import FeedbackDecision
 from unknownplayer.store import Store
-from unknownplayer.web import Browser
+from unknownplayer.web import Browser, change
 from unknownplayer.worker import Worker
 
 
@@ -683,4 +683,39 @@ def test_focused_look_does_not_waive_payment_account_and_external_guards(tmp_pat
       section>*{width:33%;height:100%;display:block}</style>
       <section><button>确认充值</button><input type=password><a href="https://example.invalid/">离开</a></section>"""
     with page_server(extra) as url:
+        asyncio.run(case(url))
+
+
+@pytest.mark.parametrize(
+    "script, allowed",
+    [
+        ("fight.style.background='#fff'", True),
+        ("fight.style.background='#fff';room.querySelector('b').innerText='演武场 2'", True),
+        ("fight.style.background='#fff';room.querySelector('b').innerText='拆除'", False),
+        ("fight.style.background='#fff';room.disabled=true", False),
+        ("fight.style.background='#fff';room.style.left='60px'", False),
+        ("fight.style.background='#fff';room.replaceWith(room.cloneNode(true))", False),
+        ("fight.style.background='#fff';room.querySelector('b').innerText=''", False),
+        ("fight.style.background='#fff';lid.hidden=false", False),
+        ("plain.style.background='#fff';room.remove()", False),
+    ],
+)
+def test_animation_inside_a_button_does_not_stop_a_tap_on_it(tmp_path, script, allowed):
+    async def case(url):
+        db, published = start(tmp_path, url)
+        async with Browser(db, db.tasks(published["id"])[0]) as tab:
+            before = await tab.frame()
+            await tab.page.evaluate(f"()=>{{{script}}}")
+            tap = action(kind="click", x=0.25, y=0.15)
+            after = await tab.frame(observe=False)
+            assert change(before, after, (tap.x, tap.y)) >= 0.125
+            assert await tab.fresh(before, tap) is allowed
+
+    with page_server(
+        "<div id=plain style='position:absolute;left:0;top:0;width:200px;height:200px;background:#000'></div>"
+        "<button id=room style='position:absolute;left:20px;top:40px;width:160px;height:140px;background:none;border:0'>"
+        "<b style='position:absolute;left:0;top:0;color:#888'>演武场 1</b>"
+        "<i id=fight style='position:absolute;inset:30px 10px;background:#000'></i></button>"
+        "<div id=lid hidden style='position:absolute;left:0;top:0;width:200px;height:200px;background:#fff'></div>"
+    ) as url:
         asyncio.run(case(url))

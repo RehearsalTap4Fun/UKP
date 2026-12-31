@@ -244,6 +244,17 @@ class Browser:
                     ] : box);
                 };
                 document.addEventListener('scroll', onScroll, true);
+                // What each button was when the player saw it. Animation drawn behind
+                // or over a button doesn't make it another button.
+                const describe = e=>{
+                    const label = (e.ariaLabel || e.innerText || '').replace(/[\\d\\s]+/g,' ').trim();
+                    const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+                    return label && r.width && {box: [r.left,r.top,r.right,r.bottom], look: [label,
+                        s.backgroundColor, !!e.disabled, e.ariaDisabled, e.ariaSelected,
+                        e.ariaPressed, e.ariaChecked, e.ariaExpanded].join('|')};
+                };
+                const buttons = 'button,a,[role=button],[role=tab]';
+                const controls = new Map([...document.querySelectorAll(buttons)].map(e=>[e,describe(e)]));
                 return point=>{
                     const aligned = anchor().every((value,i)=>value===start[i]);
                     if (point==='layout') {
@@ -251,6 +262,12 @@ class Browser:
                         return aligned && !pageMoved ? [...scrollers.values()] : null;
                     }
                     if (!aligned) return false;
+                    if (point?.same) {
+                        const e = document.elementFromPoint(...point.same)?.closest(buttons);
+                        const was = controls.get(e), now = was && describe(e);
+                        return !!now && was.look===now.look &&
+                            was.box.every((v,i)=>Math.abs(v-now.box[i])<=4);
+                    }
                     if (point) {
                         const target = document.elementFromPoint(...point);
                         if (pageMoved || !target || !document.hasFocus()) return false;
@@ -319,11 +336,21 @@ class Browser:
             action.kind in ("click", "nickname", "drag")
             and change(old, new, (action.x, action.y)) >= 0.125
         ):
-            return False
+            # A person still taps a room while a fight goes on inside it.
+            return action.kind == "click" and await self.same_control(action)
         return (
             action.kind != "drag"
             or change(old, new, (action.end_x, action.end_y)) < 0.125
         )
+
+    async def same_control(self, action):
+        """The pixels moved. Is the button under the tap still the one that was seen?"""
+        try:
+            return await self.surface.evaluate(
+                "(test,same)=>test({same})", self.coords(action.x, action.y)
+            )
+        except Error:
+            return False
 
     def coords(self, x, y):
         return min(round(self.w * x), self.w - 1), min(round(self.h * y), self.h - 1)
