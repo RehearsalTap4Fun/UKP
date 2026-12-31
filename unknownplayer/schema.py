@@ -196,6 +196,10 @@ class Plan(Record):
     vision_policy: Literal["full", "limited-v1"] | None = Field(
         None, exclude_if=lambda value: value is None
     )
+    # Rhythm and attitude to guides taken from people's records. Omission keeps the old.
+    habits: Literal["observed-v1"] | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
     # An explicit False on a limited plan selects the research control without look.
     allow_look: bool | None = Field(None, strict=True, exclude_if=lambda v: v is None)
     # Which paired device plays. "any" takes whichever is free, omission means this computer.

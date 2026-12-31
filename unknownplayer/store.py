@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 
+from .habits import CAPABILITY as HABITS
 from .schema import TEMPLATES, ExecutionSettings, Project, uid
 from .vision import PERSONAL_FEEDBACK, available, compatible, limited
 
@@ -416,6 +417,14 @@ class Store:
             if vision != "full" and not self.settings()["limited_vision_enabled"]:
                 raise Conflict("有限视野实验已关闭，请先启用再发布")
             raw.update(vision_policy=vision, allow_look=look)
+            habits = item.habits
+            if previous:
+                kept = {t.get("habits") for t in previous.values()}
+                if len(kept) != 1 or (habits and habits not in kept):
+                    raise Conflict("原档续玩必须保持原来的操作节奏")
+                habits = kept.pop()
+            if habits:
+                raw["habits"] = habits
             if limited(raw) and policy == "feedback-v1":
                 # A missing marker on a published task means the earlier, calibrated
                 # personal-image check. Continuing a save must preserve that contract.
@@ -478,6 +487,9 @@ class Store:
                 if vision != "full":
                     task["required"].append(vision)
                     task["vision_seed"] = uid()
+                if raw.get("habits"):
+                    task["habits"] = raw["habits"]
+                    task["required"].append(HABITS)
                 if raw.get("feedback_source"):
                     task["feedback_source"] = raw["feedback_source"]
                     task["required"].append(raw["feedback_source"])

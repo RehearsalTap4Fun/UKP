@@ -8,6 +8,7 @@ from hashlib import sha256
 
 from playwright.async_api import Error as BrowserError
 
+from . import habits
 from .analysis import review_plan, validate_report
 from .gateway import Unavailable
 from .patience import THINK_SECONDS
@@ -411,7 +412,8 @@ class Worker:
             self.require(t)
             elapsed = time.monotonic() - started
             looking = a.kind == "look"
-            cost = LOOK_SECONDS if looking else THINK_SECONDS
+            pace = habits.seconds(t, a, getattr(tab, "target", None))
+            cost = LOOK_SECONDS if looking else pace or THINK_SECONDS
             # Once a person's thinking would use up the session, send no further input.
             # A request to stop is a non-input and can still be recorded as such.
             if (
@@ -447,7 +449,12 @@ class Worker:
             sent = executing if looking else time.monotonic()
             last = await tab.frame()
             # The model's own thinking time isn't play: a person's is counted instead.
-            played = cost if looking else round(cost + time.monotonic() - executing, 2)
+            # A measured pace already spans the whole gap between two inputs.
+            played = (
+                cost
+                if looking or pace
+                else round(cost + time.monotonic() - executing, 2)
+            )
             after = folder / f"{seq:04d}-after.png"
             after.write_bytes(last)
             await tab.checkpoint()

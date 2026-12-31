@@ -26,6 +26,7 @@ from .feedback_review import Verdict, feedback_checks, save_verdict
 from .gateway import Subscription, Unavailable
 from .grouping import Groupings
 from .hub import Hub, relay_request
+from .habits import CAPABILITY as HABITS
 from .human import Humans, Invitation, Remark
 from .lan import MARK, Lan
 from .patience import ledger
@@ -60,6 +61,7 @@ TASK_FIELDS = {
     "plan",
     "player_policy",
     "feedback_source",
+    "habits",
     "vision_policy",
     "allow_look",
     "project",
@@ -410,6 +412,7 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None, lan_port=
             supports_player_policy=True,
             supports_vision_policy=True,
             personal_feedback_capability=PERSONAL_FEEDBACK,
+            habits_capability=HABITS,
             limited_vision_enabled=db.settings()["limited_vision_enabled"],
             max_parallel=db.parallel_limit(),
             parallel_ceiling=MAX_PLAYERS,

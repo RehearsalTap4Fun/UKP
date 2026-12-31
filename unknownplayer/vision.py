@@ -10,13 +10,16 @@ from math import hypot
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageStat
 
+from .habits import CAPABILITY as HABITS
+from .habits import VERSION as OBSERVED
+
 # These geometry, salience, scene and timing constants are experimental assumptions,
 # not estimates of eye movements. Change the version before changing published rules.
 VERSION = "limited-v1"
 PERSONAL_FEEDBACK = "personal-feedback-v1"
 LOOK_SECONDS = 0.33
 MAX_LOOKS = 2
-CAPABILITIES = frozenset({"web", VERSION, PERSONAL_FEEDBACK})
+CAPABILITIES = frozenset({"web", VERSION, PERSONAL_FEEDBACK, HABITS})
 FRAME = re.compile(r"[0-9]{4,}-(?:before|after|(?:before|view)-[0-9a-f]{16})\.png")
 PERSONAL = re.compile(r"[0-9]{4,}-view-[0-9a-f]{16}\.png")
 
@@ -38,6 +41,10 @@ def compatible(task, capabilities):
     if task.get("feedback_source") is not None and not personal_feedback(task):
         return False
     if personal_feedback(task) != (PERSONAL_FEEDBACK in required):
+        return False
+    if task.get("habits") not in (None, OBSERVED):
+        return False
+    if (task.get("habits") == OBSERVED) != (HABITS in required):
         return False
     if limited(task):
         return (

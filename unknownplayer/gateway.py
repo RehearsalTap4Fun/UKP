@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from . import claude
 from .analysis import carries_feedback, complaints
+from .habits import NOTE, observed
 from .player_state import enhanced, previous_event, recall
 from .schema import (
     DIMENSIONS,
@@ -510,6 +511,8 @@ wait 短等，stop 主动结束本次，abandon 自然模式明确放弃，compl
 gain 只看当前画面新出现的收获。过关、抽到新角色、解锁新内容填大进展，领到奖励、数值变强填小进展，其余填无。同一收获只报一次。
 bother 用几个字写此刻让本人嫌烦的事，如步骤太多、反复点击、等太久，没有就留空。只写真实感受，期待或顺畅时留空。
 """
+        if observed(t):
+            prompt += NOTE
         if enhanced(t):
             basis = "只根据当前画面判断上次预期"
             if limited(t) and context["previous"]:

@@ -31,15 +31,17 @@ export type VisionPolicy = "full" | "limited-v1";
 export const visionName = (plan: {
   vision_policy?: VisionPolicy;
   allow_look?: boolean;
+  habits?: string;
 }) =>
-  plan.vision_policy === "limited-v1"
+  (plan.vision_policy === "limited-v1"
     ? plan.allow_look === false
       ? "有限视野 · 关闭再看"
       : "有限视野 · 可再看"
-    : "完整视野";
+    : "完整视野") + (plan.habits ? " · 真人节奏" : "");
 export const policyName = (policy?: PlayerPolicy) =>
   policy === "feedback-v1" ? "反馈与记忆增强" : "经典策略";
 export type Plan = {
+  habits?: string;
   player_policy?: PlayerPolicy;
   vision_policy?: VisionPolicy;
   allow_look?: boolean;
@@ -225,6 +227,7 @@ export type Patience = {
   others: { name: string; leave: number | null }[];
 };
 export type Task = {
+  habits?: string;
   player_policy?: PlayerPolicy;
   feedback_source?: string;
   vision_policy?: VisionPolicy;
@@ -353,6 +356,7 @@ export type State = {
   supports_player_policy?: boolean;
   supports_vision_policy?: boolean;
   personal_feedback_capability?: string;
+  habits_capability?: string;
   limited_vision_enabled?: boolean;
   supports_unlimited_time?: boolean;
   max_parallel?: number;

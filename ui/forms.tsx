@@ -345,14 +345,21 @@ export function CreatePlan({
   const [vision, setVision] = useState<VisionPolicy>("full");
   const visionPolicy = resume ? (copy?.vision_policy ?? "full") : vision;
   const limited = visionPolicy === "limited-v1";
+  const [measured, setMeasured] = useState(!!copy?.habits);
+  const habits = resume
+    ? copy?.habits
+    : measured && s.habits_capability
+      ? "observed-v1"
+      : undefined;
   const incompatible =
-    limited &&
     !resume &&
     chosen?.online &&
-    (!chosen.capabilities?.includes("limited-v1") ||
-      (playerPolicy === "feedback-v1" &&
-        !!s.personal_feedback_capability &&
-        !chosen.capabilities.includes(s.personal_feedback_capability)));
+    ((habits && !chosen.capabilities?.includes(s.habits_capability!)) ||
+      (limited &&
+        (!chosen.capabilities?.includes("limited-v1") ||
+          (playerPolicy === "feedback-v1" &&
+            !!s.personal_feedback_capability &&
+            !chosen.capabilities.includes(s.personal_feedback_capability)))));
   const disabledVision = limited && s.limited_vision_enabled === false;
   const [timeLimit, setTimeLimit] = useState({
     unlimited: copy?.unlimited_time ?? false,
@@ -393,6 +400,7 @@ export function CreatePlan({
         player_policy: s.supports_player_policy ? playerPolicy : undefined,
         vision_policy: s.supports_vision_policy ? visionPolicy : undefined,
         allow_look: resume ? copy?.allow_look : undefined,
+        habits,
         device: resume || place === "local" ? undefined : place,
         unlimited_time: !resume && timeLimit.unlimited ? true : undefined,
         minutes: d.get("minutes") ? Number(d.get("minutes")) : null,
@@ -566,6 +574,25 @@ export function CreatePlan({
                 </small>
               </label>
             )}
+            {s.habits_capability && (
+              <label>
+                操作节奏
+                <select
+                  aria-label="操作节奏"
+                  disabled={resume}
+                  value={habits ? "observed" : "steady"}
+                  onChange={(e) => setMeasured(e.target.value === "observed")}
+                >
+                  <option value="steady">固定节奏</option>
+                  <option value="observed">真人节奏（实验）</option>
+                </select>
+                <small>
+                  {habits
+                    ? "快慢参照两位真人的点击间隔，引导只当作建议。同样时长会多走很多步，花费更高。"
+                    : "每次操作都算四秒左右。"}
+                </small>
+              </label>
+            )}
             {s.supports_vision_policy && (
               <label>
                 视觉感知
@@ -597,7 +624,7 @@ export function CreatePlan({
           </div>
           {incompatible && (
             <small className="danger" role="alert">
-              所选设备不支持当前视野或反馈版本，请更新设备或改选其他设备。
+              所选设备不支持当前视野、节奏或反馈版本，请更新设备或改选其他设备。
             </small>
           )}
           {disabledVision && (
