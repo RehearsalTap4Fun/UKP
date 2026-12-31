@@ -690,20 +690,28 @@ def test_focused_look_does_not_waive_payment_account_and_external_guards(tmp_pat
     "script, allowed",
     [
         ("fight.style.background='#fff'", True),
-        ("fight.style.background='#fff';room.querySelector('b').innerText='演武场 2'", True),
+        ("fight.style.background='#fff';room.querySelector('b').innerText='演武场 2'", False),
         ("fight.style.background='#fff';room.querySelector('b').innerText='拆除'", False),
-        ("fight.style.background='#fff';room.disabled=true", False),
+        ("fight.style.background='#fff';room.ariaDisabled='true'", False),
         ("fight.style.background='#fff';room.style.left='60px'", False),
         ("fight.style.background='#fff';room.replaceWith(room.cloneNode(true))", False),
         ("fight.style.background='#fff';room.querySelector('b').innerText=''", False),
         ("fight.style.background='#fff';lid.hidden=false", False),
         ("plain.style.background='#fff';room.remove()", False),
+        ("fight.style.background='#fff';room.dataset.room='2'", False),
+        ("fight.style.background='#fff';room.ariaLabel='拆除'", False),
+        ("fight.style.background='#fff';room.href='#b'", False),
+        # Something was over it when the player looked, so they meant that instead.
+        ("cover.remove()", False),
+        ("cover.style.zIndex=-1", False),
     ],
 )
 def test_animation_inside_a_button_does_not_stop_a_tap_on_it(tmp_path, script, allowed):
     async def case(url):
         db, published = start(tmp_path, url)
         async with Browser(db, db.tasks(published["id"])[0]) as tab:
+            if "cover" in script:
+                await tab.page.evaluate("cover.hidden=false")
             before = await tab.frame()
             await tab.page.evaluate(f"()=>{{{script}}}")
             tap = action(kind="click", x=0.25, y=0.15)
@@ -713,9 +721,10 @@ def test_animation_inside_a_button_does_not_stop_a_tap_on_it(tmp_path, script, a
 
     with page_server(
         "<div id=plain style='position:absolute;left:0;top:0;width:200px;height:200px;background:#000'></div>"
-        "<button id=room style='position:absolute;left:20px;top:40px;width:160px;height:140px;background:none;border:0'>"
+        "<a id=room href='#a' data-room=1 style='position:absolute;left:20px;top:40px;width:160px;height:140px;background:none;border:0'>"
         "<b style='position:absolute;left:0;top:0;color:#888'>演武场 1</b>"
-        "<i id=fight style='position:absolute;inset:30px 10px;background:#000'></i></button>"
+        "<i id=fight style='position:absolute;inset:30px 10px;background:#000'></i></a>"
+        "<button id=cover hidden style='position:absolute;left:0;top:0;width:200px;height:200px;background:#fff'>查看地图</button>"
         "<div id=lid hidden style='position:absolute;left:0;top:0;width:200px;height:200px;background:#fff'></div>"
     ) as url:
         asyncio.run(case(url))

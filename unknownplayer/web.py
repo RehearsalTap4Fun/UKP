@@ -244,17 +244,25 @@ class Browser:
                     ] : box);
                 };
                 document.addEventListener('scroll', onScroll, true);
-                // What each button was when the player saw it. Animation drawn behind
-                // or over a button doesn't make it another button.
+                // What each button was when the player saw it, and which button was on top
+                // where. Animation behind or over a button doesn't make it another one.
                 const describe = e=>{
-                    const label = (e.ariaLabel || e.innerText || '').replace(/[\\d\\s]+/g,' ').trim();
+                    const says = (e.innerText || '').replace(/\\s+/g,' ').trim(), name = e.ariaLabel || '';
                     const r = e.getBoundingClientRect(), s = getComputedStyle(e);
-                    return label && r.width && {box: [r.left,r.top,r.right,r.bottom], look: [label,
-                        s.backgroundColor, !!e.disabled, e.ariaDisabled, e.ariaSelected,
-                        e.ariaPressed, e.ariaChecked, e.ariaExpanded].join('|')};
+                    return (says || name) && r.width && {box: [r.left,r.top,r.right,r.bottom],
+                        look: JSON.stringify([says, name, e.id, e.href, e.value, {...e.dataset},
+                            s.backgroundColor, !!e.disabled, e.ariaDisabled, e.ariaSelected,
+                            e.ariaPressed, e.ariaChecked, e.ariaExpanded])};
                 };
                 const buttons = 'button,a,[role=button],[role=tab]';
+                const onTop = (x,y)=>document.elementFromPoint(x,y)?.closest(buttons) || null;
                 const controls = new Map([...document.querySelectorAll(buttons)].map(e=>[e,describe(e)]));
+                const step = 8, columns = Math.ceil(innerWidth/step), top = [];
+                if (controls.size) for (let y=0; y<innerHeight; y+=step)
+                    for (let x=0; x<innerWidth; x+=step) top.push(onTop(x,y));
+                // The tapped point isn't known yet, so every sample around it must agree.
+                const seenOnTop = (e,x,y)=>[0,1].every(dy=>[0,1].every(dx=>
+                    top[(Math.floor(y/step)+dy)*columns+Math.floor(x/step)+dx]===e));
                 return point=>{
                     const aligned = anchor().every((value,i)=>value===start[i]);
                     if (point==='layout') {
@@ -263,9 +271,9 @@ class Browser:
                     }
                     if (!aligned) return false;
                     if (point?.same) {
-                        const e = document.elementFromPoint(...point.same)?.closest(buttons);
+                        const e = onTop(...point.same);
                         const was = controls.get(e), now = was && describe(e);
-                        return !!now && was.look===now.look &&
+                        return !!now && seenOnTop(e, ...point.same) && was.look===now.look &&
                             was.box.every((v,i)=>Math.abs(v-now.box[i])<=4);
                     }
                     if (point) {
