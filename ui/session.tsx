@@ -25,6 +25,7 @@ import {
   terminal,
   limitText,
   policyName,
+  isLimited,
   visionName,
   stepProgress,
   timeProgress,
@@ -107,7 +108,7 @@ export function Session({
     })),
   ];
   const extra = tab === 3 ? extras[extraIndex] : undefined;
-  const limited = t.vision_policy === "limited-v1";
+  const limited = isLimited(t.vision_policy);
   const record = extra ?? event;
   const vision = record?.vision;
   const personal = side === "personal" || side === "regions";

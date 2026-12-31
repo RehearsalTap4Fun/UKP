@@ -264,7 +264,11 @@ class Worker:
         )
 
     async def play(self, t, tab, folder):
-        gaze = Gaze(t["vision_seed"], t["player"]["reading"]) if limited(t) else None
+        gaze = (
+            Gaze(t["vision_seed"], t["player"]["reading"], t["vision_policy"])
+            if limited(t)
+            else None
+        )
         input_png = None
         scene_start = len(t["events"]) + 1
         hiccup = False

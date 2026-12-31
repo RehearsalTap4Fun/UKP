@@ -12,6 +12,7 @@ import {
   VisionPolicy,
   duration,
   activity,
+  isLimited,
 } from "./types";
 import { Dialog, Avatar } from "./common";
 type Base = {
@@ -344,7 +345,7 @@ export function CreatePlan({
   const playerPolicy = resume ? (copy?.player_policy ?? "classic") : policy;
   const [vision, setVision] = useState<VisionPolicy>("full");
   const visionPolicy = resume ? (copy?.vision_policy ?? "full") : vision;
-  const limited = visionPolicy === "limited-v1";
+  const limited = isLimited(visionPolicy);
   const [measured, setMeasured] = useState(!!copy?.habits);
   const habits = resume
     ? copy?.habits
@@ -356,7 +357,7 @@ export function CreatePlan({
     chosen?.online &&
     ((habits && !chosen.capabilities?.includes(s.habits_capability!)) ||
       (limited &&
-        (!chosen.capabilities?.includes("limited-v1") ||
+        (!chosen.capabilities?.includes(visionPolicy) ||
           (playerPolicy === "feedback-v1" &&
             !!s.personal_feedback_capability &&
             !chosen.capabilities.includes(s.personal_feedback_capability)))));
@@ -609,6 +610,12 @@ export function CreatePlan({
                   >
                     有限视野（实验）
                   </option>
+                  <option
+                    value="limited-v2"
+                    disabled={s.limited_vision_enabled === false}
+                  >
+                    有限视野 · 有余光（实验）
+                  </option>
                 </select>
                 <small>
                   {resume
@@ -616,7 +623,7 @@ export function CreatePlan({
                     : s.limited_vision_enabled === false
                       ? "有限视野已停止派发。"
                       : limited
-                        ? "周边模糊。可主动再看，每次用 1 次决策，暂计 0.33 秒。"
+                        ? `${visionPolicy === "limited-v2" ? "离视线越远越模糊，字认不清，按钮的框和位置还在。" : "周边只剩色块。"}可主动再看，每次用 1 次决策，暂计 0.33 秒。`
                         : "玩家看到完整脱敏画面。每人只试玩一次。"}
                 </small>
               </label>

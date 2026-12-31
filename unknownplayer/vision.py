@@ -1,4 +1,4 @@
-"""limited-v1. Only already redacted pixels and this player's receipts enter gaze selection."""
+"""limited-v1 and limited-v2. Only already redacted pixels and this player's receipts enter gaze selection."""
 
 import io
 import random
@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
-from math import hypot
+from math import hypot, log
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageStat
 
@@ -16,16 +16,26 @@ from .habits import VERSION as OBSERVED
 # These geometry, salience, scene and timing constants are experimental assumptions,
 # not estimates of eye movements. Change the version before changing published rules.
 VERSION = "limited-v1"
+# limited-v2 changes only what lies outside the clear regions. v1 reduces all of it to
+# colour fields, so a bright framed button 100 px away is as invisible as one 700 px away.
+GRADED = "limited-v2"
+VERSIONS = (VERSION, GRADED)
+# Blur sigma in page pixels: at the edge of a clear region, then per pixel beyond it.
+# A person's acuity alone would blur less. The excess stands in for crowding, which
+# stops people reading text beside other text. A text recogniser read nothing even at
+# half this blur, but a vision model still could, so the model's own eye set the value.
+# Chosen on rendered pages, not fitted to anyone.
+EDGE_BLUR, BLUR_RATE, WIDEST = 4.5, 0.002, 5.5
 PERSONAL_FEEDBACK = "personal-feedback-v1"
 LOOK_SECONDS = 0.33
 MAX_LOOKS = 2
-CAPABILITIES = frozenset({"web", VERSION, PERSONAL_FEEDBACK, HABITS})
+CAPABILITIES = frozenset({"web", *VERSIONS, PERSONAL_FEEDBACK, HABITS})
 FRAME = re.compile(r"[0-9]{4,}-(?:before|after|(?:before|view)-[0-9a-f]{16})\.png")
 PERSONAL = re.compile(r"[0-9]{4,}-view-[0-9a-f]{16}\.png")
 
 
 def limited(task):
-    return task.get("vision_policy", "full") == VERSION
+    return task.get("vision_policy", "full") in VERSIONS
 
 
 def personal_feedback(task):
@@ -49,13 +59,13 @@ def compatible(task, capabilities):
     if limited(task):
         return (
             bool(task.get("vision_seed"))
-            and VERSION in required
+            and set(VERSIONS) & required == {task["vision_policy"]}
             and required.issubset(capabilities)
         )
     return (
         task.get("vision_policy", "full") == "full"
         and not task.get("allow_look")
-        and VERSION not in required
+        and not set(VERSIONS) & required
         and required.issubset(capabilities)
     )
 
@@ -149,6 +159,39 @@ def peripheral(image):
     )
 
 
+def graded(image, regions):
+    """Text turns illegible at the edge of sight while frames keep their place."""
+    w, h = image.size
+    cell = 8
+    size = (w + cell - 1) // cell, (h + cell - 1) // cell
+    steps = 8
+    ratio = WIDEST / EDGE_BLUR
+    levels = []
+    for j in range(size[1]):
+        for i in range(size[0]):
+            x, y = (i + 0.5) * cell, (j + 0.5) * cell
+            beyond = float("inf")
+            for cx, cy, rx, ry in regions:
+                e = hypot((x - cx) / rx, (y - cy) / ry)
+                gap = hypot(x - cx, y - cy) * (1 - 1 / e) if e > 1 else 0
+                beyond = min(beyond, gap)
+            sigma = min(WIDEST, EDGE_BLUR + BLUR_RATE * beyond)
+            levels.append(round(255 * log(sigma / EDGE_BLUR) / log(ratio)))
+    depth = Image.new("L", size)
+    depth.putdata(levels)
+    depth = depth.resize((size[0] * cell, size[1] * cell), Image.Resampling.BILINEAR)
+    depth = depth.crop((0, 0, w, h))
+    result = image.filter(ImageFilter.GaussianBlur(EDGE_BLUR))
+    top = depth.getextrema()[1]
+    for n in range(1, steps + 1):
+        if top <= 255 * (n - 1) / steps:
+            break
+        blurred = image.filter(ImageFilter.GaussianBlur(EDGE_BLUR * ratio ** (n / steps)))
+        mask = depth.point([min(255, max(0, v * steps - 255 * (n - 1))) for v in range(256)])
+        result = Image.composite(blurred, result, mask)
+    return result
+
+
 def composite(image, surround, regions, masks):
     alpha = Image.new("L", image.size)
     # Each independent feather runs outwards. Overlap cannot dim another sharp centre.
@@ -186,7 +229,8 @@ class View:
 class Gaze:
     """A private, disposable history. Preparing a candidate never advances the stream."""
 
-    def __init__(self, seed, reading):
+    def __init__(self, seed, reading, policy=VERSION):
+        self.policy = policy
         self.seed = seed
         self.count = region_limit(reading)
         self.step = 0
@@ -251,7 +295,10 @@ class Gaze:
             if len(regions) == self.count:
                 break
         out = io.BytesIO()
-        composite(image, peripheral(image), regions, masks).save(out, "PNG")
+        surround = (
+            graded(image, regions) if self.policy == GRADED else peripheral(image)
+        )
+        composite(image, surround, regions, masks).save(out, "PNG")
         return View(
             out.getvalue(),
             (w, h),

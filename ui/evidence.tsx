@@ -4,6 +4,7 @@ import {
   EvidenceRow,
   duration,
   policyName,
+  isLimited,
   visionName,
 } from "./types";
 
@@ -58,7 +59,7 @@ export function PlayerFeedback({
   )
     return null;
   const next =
-    task.vision_policy === "limited-v1"
+    isLimited(task.vision_policy)
       ? task.events.find((row) => row.feedback?.event_id === event.id)
       : task.events[event.seq];
   const fb = next?.feedback;
@@ -162,7 +163,7 @@ export function SegmentDetails({
           <b>{stats.forced} 次</b>
         </div>
       </div>
-      {task.vision_policy === "limited-v1" && (
+      {isLimited(task.vision_policy) && (
         <p>
           再看 {stats.looks ?? 0} 次 · 拦截 {stats.skipped_count} 次 ·
           {stats.first_click
@@ -189,7 +190,7 @@ export function SegmentDetails({
       {task.player_policy === "feedback-v1" && (
         <p>
           本人反馈 {assessed}/{opportunities}{" "}
-          {task.vision_policy === "limited-v1" ? "次可核对输入" : "个相邻步骤"}{" "}
+          {isLimited(task.vision_policy) ? "次可核对输入" : "个相邻步骤"}{" "}
           ·{" "}
           {Object.entries(resultNames)
             .map(

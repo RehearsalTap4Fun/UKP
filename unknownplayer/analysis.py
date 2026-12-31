@@ -4,6 +4,7 @@ from collections import Counter
 from statistics import mean
 
 from .schema import DIMENSIONS
+from .vision import GRADED
 from .vision import available as view_available
 from .vision import limited
 
@@ -583,7 +584,7 @@ def markdown(plan, tasks):
             look = "可再看" if task.get("allow_look") else "关闭再看"
             lines.extend(
                 [
-                    f"有限视野（{look}）　本段决策 {stats['decisions']} 次，再看 {stats['looks']} 次，拦截 {stats['skipped_count']} 次。{landing}。",
+                    f"有限视野{'·有余光' if task['vision_policy'] == GRADED else ''}（{look}）　本段决策 {stats['decisions']} 次，再看 {stats['looks']} 次，拦截 {stats['skipped_count']} 次。{landing}。",
                     "",
                 ]
             )

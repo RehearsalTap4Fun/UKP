@@ -97,6 +97,19 @@ def test_explicit_research_group_and_disable_only_new_limited_dispatch(tmp_path)
     assert t["plan"] == b["id"] and not t["allow_look"]
 
 
+def test_each_limited_version_needs_a_device_that_declares_it(tmp_path):
+    db = Store(tmp_path)
+    p = db.publish(plan(vision_policy="limited-v2"), "p")
+    assert p["allow_look"]
+    both = {"web", "personal-feedback-v1"}
+    assert db.claim("older", {*both, "limited-v1"}) is None
+    task = db.claim("newer", {*both, "limited-v2"})
+    assert task["vision_policy"] == "limited-v2" and "limited-v1" not in task["required"]
+    db.set_settings(ExecutionSettings(limited_vision_enabled=False))
+    with pytest.raises(Conflict):
+        db.publish(plan(vision_policy="limited-v2"), "q")
+
+
 @pytest.mark.parametrize("old_feedback", [False, True])
 def test_continuation_inherits_view_and_personal_evidence_but_not_old_focus(
     tmp_path, old_feedback

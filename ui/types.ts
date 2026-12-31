@@ -27,16 +27,17 @@ export type Project = {
   revision: number;
 };
 export type PlayerPolicy = "classic" | "feedback-v1";
-export type VisionPolicy = "full" | "limited-v1";
+export type VisionPolicy = "full" | "limited-v1" | "limited-v2";
+export const isLimited = (policy?: VisionPolicy) =>
+  policy === "limited-v1" || policy === "limited-v2";
 export const visionName = (plan: {
   vision_policy?: VisionPolicy;
   allow_look?: boolean;
   habits?: string;
 }) =>
-  (plan.vision_policy === "limited-v1"
-    ? plan.allow_look === false
-      ? "有限视野 · 关闭再看"
-      : "有限视野 · 可再看"
+  (isLimited(plan.vision_policy)
+    ? (plan.vision_policy === "limited-v2" ? "有限视野（有余光）" : "有限视野") +
+      (plan.allow_look === false ? " · 关闭再看" : " · 可再看")
     : "完整视野") + (plan.habits ? " · 真人节奏" : "");
 export const policyName = (policy?: PlayerPolicy) =>
   policy === "feedback-v1" ? "反馈与记忆增强" : "经典策略";

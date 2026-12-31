@@ -21,7 +21,7 @@ from .hub import PROTOCOL
 from .launcher import try_lock
 from .schema import ExecutionSettings
 from .store import FINAL, Conflict, Store, dump
-from .vision import VERSION, available, compatible, view_files, views
+from .vision import VERSIONS, available, compatible, view_files, views
 from .worker import Worker
 
 log = logging.getLogger(__name__)
@@ -94,7 +94,7 @@ class Runner:
     def capabilities(self):
         capabilities = set(self.worker.adapter.capabilities)
         if not self.db.settings()["limited_vision_enabled"]:
-            capabilities.discard(VERSION)
+            capabilities -= set(VERSIONS)
         return sorted(capabilities)
 
     def adopt(self, task, plan):

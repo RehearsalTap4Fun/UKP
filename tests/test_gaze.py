@@ -135,3 +135,49 @@ def test_continuously_flashing_tile_has_less_weight_than_a_single_change():
     assert sum(selected(i, light) for i in range(8)) < sum(
         selected(i, dark) for i in range(8)
     )
+
+
+def contrast(image, box):
+    from PIL import ImageStat
+
+    return ImageStat.Stat(image.convert("L").crop(box)).stddev[0]
+
+
+def test_graded_view_keeps_a_far_frame_and_shares_v1_gaze_exactly():
+    from unknownplayer.vision import GRADED, Gaze, composite, graded, peripheral
+
+    page = Image.new("RGB", (440, 820), "#15100e")
+    draw = ImageDraw.Draw(page)
+    draw.rectangle((361, 6, 431, 34), "#1d1613", "#c8b890", 2)
+    draw.rectangle((372, 14, 420, 26), "#c8b890")
+    draw.rectangle((80, 760, 186, 819), "#3a2a20", "#e0a840", 3)
+    regions = [(130, 700, 123, 35)]
+    box = (355, 0, 437, 40)
+    assert contrast(graded(page, regions), box) > 2 * contrast(peripheral(page), box)
+    # Nothing outside is left as sharp as it was, even right beside the clear edge.
+    near = (80, 750, 186, 775)
+    assert contrast(graded(page, regions), near) < 0.95 * contrast(page, near)
+    mask = (361, 6, 431, 34)
+    covered = composite(page, graded(page, regions), regions, [mask])
+    assert covered.crop((361, 6, 432, 35)).getcolors() == [(71 * 29, (38, 51, 64))]
+
+    data = card()
+    old, new = Gaze("seed", 80), Gaze("seed", 80, GRADED)
+    for kind in ("look", "click", "scroll"):
+        a, b = old.observe(data), new.observe(data)
+        assert a.regions == b.regions and a.png != b.png
+        event = dict(kind=kind, x=0.5, y=0.3, input_sent=kind != "look")
+        old.commit(a, event)
+        new.commit(b, event)
+
+
+def test_graded_blur_never_sharpens_with_distance_and_ignores_far_regions():
+    from unknownplayer.vision import graded
+
+    page = Image.new("RGB", (440, 820), "black")
+    draw = ImageDraw.Draw(page)
+    for y in range(0, 820, 40):
+        draw.rectangle((0, y, 440, y + 11), "white")
+    seen = graded(page, [(220, 100, 123, 35)])
+    bands = [contrast(seen, (200, y, 240, y + 40)) for y in range(140, 780, 80)]
+    assert all(b <= a + 0.5 for a, b in zip(bands, bands[1:])) and bands[0] > bands[-1]

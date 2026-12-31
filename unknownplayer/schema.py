@@ -193,7 +193,7 @@ class Plan(Record):
     player_policy: Literal["classic", "feedback-v1"] | None = Field(
         None, exclude_if=lambda value: value is None
     )
-    vision_policy: Literal["full", "limited-v1"] | None = Field(
+    vision_policy: Literal["full", "limited-v1", "limited-v2"] | None = Field(
         None, exclude_if=lambda value: value is None
     )
     # Rhythm and attitude to guides taken from people's records. Omission keeps the old.
