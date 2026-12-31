@@ -274,3 +274,76 @@ def test_pages_list_records_without_events_and_close_interrupted_ones(tmp_path):
         assert c.post("/v1/human", json=bad).status_code == 409
         assert c.post("/v1/human/h1/delete", json={}).status_code == 200
         assert c.get("/v1/human").json() == []
+
+
+def test_comparison_takes_only_people_new_to_this_build(tmp_path):
+    db = Store(tmp_path)
+    build = dict(id="g", version="v2", revision=2, width=440, height=820)
+
+    def played(person, started, version="v2", revision=2, **other):
+        return dict(
+            id=f"{person}{started}",
+            source="human",
+            project="g",
+            person=person,
+            group="tune",
+            insider=False,
+            minutes=15,
+            version=version,
+            revision=revision,
+            state="done",
+            end="limit",
+            started=started,
+            seconds=900,
+            events=[],
+            **{"why": "PRIVATE", **other},
+        )
+
+    knows = {**played("了解", 5), "insider": True}
+    rows = [
+        played("新人", 1),
+        played("老手", 1, "v1", 1),
+        played("老手", 2),
+        played("了解", 4),
+        knows,
+        {**played("正在", 6), "state": "playing"},
+    ]
+    task = dict(
+        id="t",
+        plan="p",
+        project="g",
+        created=1,
+        mode="natural",
+        build=build,
+        player=dict(id="a"),
+        state="done",
+        finish="达到计划时长",
+        minutes=4,
+        seconds=240,
+        events=[],
+    )
+    with db.tx():
+        for row in rows:
+            db.put("human", row)
+        db.put("task", task)
+        db.put("task", {**task, "id": "u", "plan": "q", "state": "running"})
+        db.put("task", {**task, "id": "w", "plan": "r", "parent": "t"})
+    result = Humans(db).against("p", "tune")
+    assert result["blocked"] == [] and result["horizon"] == 240
+    assert result["human"]["people"] == 1
+    assert result["human"]["excluded"] == {"insider": 2}
+    for plan, why in (("q", "没玩完"), ("r", "从头"), ("none", "没有")):
+        with pytest.raises(Conflict, match=why):
+            Humans(db).against(plan, "tune")
+    db.db.close()
+    with TestClient(
+        create_app(tmp_path, run=False),
+        base_url="http://127.0.0.1",
+        headers={"x-workbench": "local"},
+    ) as c:
+        answer = c.get("/v1/human/compare/p")
+        assert answer.status_code == 200 and "PRIVATE" not in answer.text
+        assert "新人" not in answer.text
+        empty = c.get("/v1/human/compare/p?group=check").json()
+        assert empty["blocked"] == ["empty_group"]
+        assert c.get("/v1/human/compare/q").status_code == 409

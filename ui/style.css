@@ -2431,3 +2431,48 @@ dd {
     margin-left: 0;
   }
 }
+.fidelity-pick {
+  display: flex;
+  margin: 14px 0;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+.fidelity-pick label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+}
+.fidelity-pick select {
+  max-width: 100%;
+  padding: 10px 12px;
+  border: 1px solid #dde0ea;
+  border-radius: 10px;
+  background: white;
+}
+.fidelity-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) 90px minmax(190px, 1fr) 1.4fr;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+.fidelity-row small {
+  display: block;
+}
+.verdict-明显不同 {
+  color: #c2362f;
+}
+.verdict-证据不足 {
+  color: #6b7084;
+}
+@media (max-width: 760px) {
+  .fidelity-row {
+    grid-template-columns: 1fr auto;
+  }
+  .fidelity-row > span,
+  .fidelity-row > small {
+    grid-column: 1 / -1;
+  }
+}

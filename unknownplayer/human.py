@@ -14,6 +14,7 @@ from typing import Annotated, Literal
 from playwright.async_api import Error, async_playwright
 from pydantic import Field
 
+from .fidelity import compare
 from .gateway import Unavailable
 from .schema import Identity, Name, Record, uid
 from .store import Conflict, allowed
@@ -309,6 +310,38 @@ class Humans:
             for row in self.db.all("human")
             if project in (None, row["project"])
         ]
+
+    def newcomers(self, project, version, revision):
+        """People whose first ever session was on this build. Others already know it."""
+        rows = sorted(
+            (r for r in self.db.all("human") if r["project"] == project),
+            key=lambda r: r["started"],
+        )
+        first, insiders = {}, {r["person"] for r in rows if r["insider"]}
+        for r in rows:
+            first.setdefault(r["person"], (r["version"], r["revision"]))
+        return [
+            {**r, "insider": r["person"] in insiders}
+            for r in rows
+            if r["state"] not in ("opening", "playing")
+            and first[r["person"]] == (r["version"], r["revision"]) == (version, revision)
+        ]
+
+    def against(self, plan, group):
+        """How far the players of one plan are from the people who played its build."""
+        tasks = self.db.tasks(plan)
+        if not tasks:
+            raise Conflict("没有这批 AI 玩家")
+        if any(t.get("parent") or t["mode"] != "natural" for t in tasks):
+            raise Conflict("只能比较从头开始、自然游玩的任务")
+        if any(t["state"] in ("queued", "running", "waiting") for t in tasks):
+            raise Conflict("这批 AI 玩家还没玩完")
+        build = tasks[0]["build"]
+        people = self.newcomers(
+            tasks[0]["project"], build["version"], build["revision"]
+        )
+        # Both open the game in an empty browser, so both start from nothing.
+        return compare(people, tasks, group=group, same_start=True)
 
     def start(self, item, headless=False):
         if self.busy:

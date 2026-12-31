@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import { MonitorPlay, Trash2 } from "lucide-react";
-import { api, date, duration, Project } from "./types";
+import { Fidelity } from "./fidelity";
+import { api, date, duration, Plan, Project, Task } from "./types";
 
 type Human = {
   id: string;
@@ -50,9 +51,13 @@ function Why({ row, refresh }: { row: Human; refresh: () => void }) {
 export function HumanPlay({
   project,
   local,
+  plans,
+  tasks,
 }: {
   project: Project;
   local: boolean;
+  plans: Plan[];
+  tasks: Task[];
 }) {
   const [rows, store] = useState<Human[]>();
   const [person, name] = useState("");
@@ -113,7 +118,9 @@ export function HumanPlay({
     }
   }
   async function remove(row: Human) {
-    if (!confirm("删除「" + row.person + "」这一局的全部记录？删除后不能恢复。"))
+    if (
+      !confirm("删除「" + row.person + "」这一局的全部记录？删除后不能恢复。")
+    )
       return;
     try {
       await api("human/" + row.id + "/delete", {});
@@ -222,6 +229,12 @@ export function HumanPlay({
           </section>
         ))}
       </article>
+      <Fidelity
+        project={project}
+        plans={plans}
+        tasks={tasks}
+        stamp={mine.map((r) => r.id + r.state).join()}
+      />
     </>
   );
 }

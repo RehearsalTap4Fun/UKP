@@ -592,7 +592,14 @@ function App() {
               empty
             ))}
           {view === 5 && <Relay />}
-          {view === 6 && <HumanPlay project={p} local={s.local !== false} />}
+          {view === 6 && (
+            <HumanPlay
+              project={p}
+              local={s.local !== false}
+              plans={s.plans}
+              tasks={s.tasks}
+            />
+          )}
           {view === 4 && (
             <>
               <ProviderSettings s={s} refresh={refresh} />

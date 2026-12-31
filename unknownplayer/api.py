@@ -501,6 +501,10 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None, lan_port=
             raise HTTPException(404)
         return row
 
+    @api.get("/v1/human/compare/{plan}")
+    async def human_compare(plan: Identity, group: Literal["tune", "check"] = "tune"):
+        return await asyncio.to_thread(humans.against, plan, group)
+
     @api.post("/v1/human/{key}/why")
     async def human_why(key: Identity, item: Remark):
         return {"id": humans.remark(key, item)["id"]}
