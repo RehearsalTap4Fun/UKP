@@ -40,6 +40,8 @@ def segment_intent(t):
     )
 
 
+FRAMES = 12
+TEXTS = 80
 TIMINGS = ("capture", "inference", "preflight", "execution", "settle", "readback")
 
 
@@ -188,6 +190,25 @@ def assessment(t, index):
     return "pending"
 
 
+def complaints(t):
+    return [
+        dict(event=e["seq"], text=e["bother"].strip())
+        for e in segment(t)
+        if (e.get("bother") or "").strip()
+    ]
+
+
+def spread(chosen, rest, count):
+    """Add steps one by one, each the farthest from those already taken."""
+    chosen, rest, order = list(chosen), sorted(rest, reverse=True), []
+    while rest and len(order) < count:
+        far = max(rest, key=lambda i: min((abs(i - c) for c in chosen), default=0))
+        rest.remove(far)
+        chosen.append(far)
+        order.append(far)
+    return order
+
+
 def review_plan(t, folder):
     """Choose whole pairs first. Text and frames share an explicit evidence index."""
     events = segment(t)
@@ -213,12 +234,15 @@ def review_plan(t, folder):
     if available:
         # Two adjacent complaints may be the same obstacle. Keep the end of
         # the run in view before spending a second full pair on that obstacle.
-        focus.extend((max(available), *issues, min(available)))
-    # An ordinary report can use five files, a continuation eight.
-    limit = 8 if t.get("prior_steps") else 5
-    ordered = list(
-        dict.fromkeys(i for i in [*focus, *reversed(available)] if i in available)
-    )
+        bothered = [c["event"] for c in complaints(t)]
+        focus.extend((max(available), *bothered[:1], *issues, min(available)))
+    # An ordinary report can use five files, a continuation eight. A long run gets
+    # more, or most of it would go unseen.
+    limit = max(8 if t.get("prior_steps") else 5, min(FRAMES, len(events) // 4))
+    ordered = list(dict.fromkeys(i for i in focus if i in available))
+    # Issues can be many. Half the pairs stay free to cover the rest of the run.
+    ordered = ordered[: max(3, limit // 4 + 1)]
+    ordered += spread(ordered, set(available) - set(ordered), limit)
     paired = ordered[: limit // 2]
     frames = [
         available[i][side] for i in sorted(paired) for side in ("before", "after")
@@ -237,7 +261,7 @@ def review_plan(t, folder):
                 text.add(judged["seq"])
     text.update(e["seq"] for e in events[:3])
     for e in reversed(events):
-        if len(text) >= 48:
+        if len(text) >= TEXTS:
             break
         text.add(e["seq"])
     return {"text": [e["seq"] for e in events if e["seq"] in text], "frames": frames}

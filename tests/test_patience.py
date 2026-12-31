@@ -57,6 +57,21 @@ def test_gains_are_capped_and_patience_does_not_revive():
     assert leave == 1 and [row["left"] for row in rows] == [0, 0]
 
 
+def test_complaints_cost_patience_once_until_they_come_back():
+    said = ["", "引导太长", "还在引导", "", "引导又来了"]
+    events = [step(i, played=0, bother=x) for i, x in enumerate(said, 1)]
+    rows, _ = replay(events, 12)
+    assert points(rows) == [[], [-1], [], [], [-1]]
+    assert rows[1]["changes"][0]["reason"] == "觉得烦：引导太长"
+
+
+def test_a_complaint_on_an_unsettled_look_still_counts():
+    first = step(1, id="a", played=0, input_sent=True, vision={"file": "x"})
+    look = step(2, played=0, kind="look", vision={"file": "x"}, bother="步骤太多")
+    rows, _ = replay([first, look], 12)
+    assert rows[1]["changes"] == [{"points": -1, "reason": "觉得烦：步骤太多"}]
+
+
 def test_one_reward_over_several_screens_counts_once():
     gains = ["大进展", "大进展", "小进展", "无", "大进展"]
     events = [step(i, played=0, gain=x) for i, x in enumerate(gains, 1)]

@@ -13,6 +13,7 @@ SECONDS_PER_POINT = 15
 NO_RESPONSE = 1
 NO_RESPONSE_AGAIN = 2
 BLOCKED = 2
+BOTHERED = 1
 INPUTS = {"click", "drag", "scroll", "nickname"}
 GAINS = {"小进展": 1, "大进展": 3}
 TYPES = {"急性子": 20, "普通": 50, "有耐心": 80}
@@ -35,7 +36,7 @@ def step_changes(events, start=0, *, per_input=False):
     """Yield (event, [(points, reason)]). Judgements made at a step concern the one before."""
     played = 0.0
     charged = 0
-    silent = blocked = False
+    silent = blocked = bothered = False
     before = pending = None
     credited = 0
     for e in events[start:]:
@@ -103,6 +104,12 @@ def step_changes(events, start=0, *, per_input=False):
             if gain and not (before and before.get("gain") == e["gain"]):
                 award = gain, e["gain"]
             before = e
+        # Being fed up is a feeling of the moment, so it counts on a look as well.
+        # Complaining on through the next step is one complaint. Coming back to it is not.
+        bother = (e.get("bother") or "").strip()
+        if bother and not bothered:
+            changes.append((-BOTHERED, "觉得烦：" + bother))
+        bothered = bool(bother)
         # Deduct before awarding, since replay caps patience after each change.
         if award:
             changes.append(award)

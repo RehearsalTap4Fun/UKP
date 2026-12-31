@@ -261,7 +261,7 @@ def test_report_uses_paired_frames_for_turning_points_and_records_actual_payload
     asyncio.run(Worker(db, model).tick())
     saved = db.get(task["id"])
     assert saved["state"] == "done", saved["message"]
-    assert 4 <= len(model.images) <= 5
+    assert len(model.images) == 12
     for seq in (10, 15):
         assert f"{seq:04d}-before.png" in model.images
         assert f"{seq:04d}-after.png" in model.images
@@ -276,7 +276,8 @@ def test_report_uses_paired_frames_for_turning_points_and_records_actual_payload
         "progress": "same",
         "evidence": "仍在原地",
     }
-    assert model.payload["paired_events"] == [10, 15]
+    # Both turning points, both ends, and the widest gaps between them.
+    assert model.payload["paired_events"] == [1, 10, 15, 39, 51, 63]
     assert saved["report"]["findings"] == [{"event": 15}]
 
 
@@ -778,3 +779,41 @@ def test_no_basis_never_promotes_a_guess_or_rewrites_an_invisible_memory(tmp_pat
     )
     t["events"].append(current)
     assert [item["event"] for item in recall(t)] == [1, 2]
+
+
+def test_report_hears_every_complaint_and_knows_what_the_player_missed(tmp_path):
+    from unknownplayer.analysis import complaints, review_plan
+    from unknownplayer.gateway import unseen_seconds
+
+    t = task_with_history(tmp_path)
+    t.update(prior_steps=0)
+    folder = tmp_path / "frames" / t["id"]
+    t["events"] = []
+    for i in range(1, 61):
+        e = dict(
+            seq=i,
+            id=f"e{i}",
+            kind="click",
+            outcome="observed",
+            time=1000 + i * 14 + (165 if i >= 40 else 0),
+            timing_ms=dict(inference=11000, execution=1000, simulated=None),
+            before=f"{i:04d}-before.png",
+            after=f"{i:04d}-after.png",
+            bother="引导太长" if i in (19, 26, 33) else "",
+        )
+        for side in ("before", "after"):
+            (folder / e[side]).touch()
+        t["events"].append(e)
+    review = review_plan(t, folder)
+    assert len(review["frames"]) == 12 and len(review["text"]) == 60
+    steps = sorted({int(name[:4]) for name in review["frames"]})
+    assert {1, 19, 60} <= set(steps)
+    assert max(b - a for a, b in zip(steps, steps[1:])) <= 21
+    assert [c["event"] for c in complaints(t)] == [19, 26, 33]
+    # Only a long loss counts, not the usual wait for the model.
+    late = [e["seq"] for e in t["events"] if unseen_seconds(t, e)]
+    assert late == [40] and unseen_seconds(t, t["events"][39]) == 167
+    # An older record without these fields still gets a report.
+    for e in t["events"]:
+        del e["bother"], e["timing_ms"], e["time"]
+    assert complaints(t) == [] and not unseen_seconds(t, t["events"][39])
