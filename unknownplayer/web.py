@@ -31,6 +31,22 @@ ACCOUNT = re.compile(
 )
 
 
+# What a tap landed on, in the game's own words. People and simulated players are
+# described by this same code. It stays local and is never part of a model request.
+TARGET = r"""e=>{
+    const button=e.closest('button,a,[role=button],[role=tab],input,textarea,select,summary,label,[onclick]');
+    const b=button||e;
+    const says=(b.innerText||b.ariaLabel||b.title||'').replace(/\s+/g,' ').trim();
+    const secret=b.matches('input,textarea') || /[\w.+-]+@[\w.-]+\.\w+|(?:\d[ -]?){11}|[A-Za-z0-9_-]{14,}/.test(says);
+    return {
+        // A long text belongs to a whole panel, not to the thing tapped.
+        text: secret || (!button && says.length>40) ? '' : says.slice(0,40),
+        role: (b.getAttribute('role')||b.tagName).toLowerCase(),
+        clickable: !b.disabled && b.ariaDisabled!=='true' && (!!button || getComputedStyle(e).cursor==='pointer'),
+    };
+}"""
+
+
 def protected_text(text):
     # Explicit payment and account signals always take priority, even for coin bundles.
     return bool(
@@ -72,6 +88,7 @@ class Browser:
         self.layout = 0
         self.scroll_regions = []
         self.redactions = []
+        self.target = None
         self.state = db.root / "sessions" / (t["id"] + ".json")
         self.state.parent.mkdir(exist_ok=True)
         self.stack = AsyncExitStack()
@@ -312,6 +329,7 @@ class Browser:
         return min(round(self.w * x), self.w - 1), min(round(self.h * y), self.h - 1)
 
     async def check(self, a):
+        self.target = None
         if a.kind in {"stop", "wait", "abandon", "complete", "look"}:
             return
         if protected_text(a.label):
@@ -349,6 +367,12 @@ class Browser:
                 raise Unavailable("policy", "受保护控件或站外操作")
             if a.kind == "nickname" and not el["nickname"]:
                 raise Unavailable("device", "未命中可用的昵称框")
+        self.target = await self.page.evaluate(
+            "([x,y])=>{const e=document.elementFromPoint(x,y);return e&&("
+            + TARGET
+            + ")(e)}",
+            self.coords(a.x, a.y),
+        )
 
     async def send(self, a):
         mouse = self.page.mouse

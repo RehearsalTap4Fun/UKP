@@ -454,6 +454,7 @@ class Worker:
                 before=before.name,
                 after=after.name,
                 changed=changed,
+                target=getattr(tab, "target", None),
                 outcome="observed",
                 elapsed=t["seconds"],
                 played=played,

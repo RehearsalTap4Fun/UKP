@@ -28,7 +28,7 @@ SESSION_SECONDS = 30 * 86400
 TRIES = 5
 LOCK_SECONDS = 60
 MARK = b"x-up-lan"
-HERE_ONLY = ("/v1/lan", "/v1/launcher", "/v1/membership", "/v1/relay/agent")
+HERE_ONLY = ("/v1/lan", "/v1/launcher", "/v1/membership", "/v1/relay/agent", "/v1/human")
 
 
 def stretch(password, salt):

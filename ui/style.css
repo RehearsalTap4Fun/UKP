@@ -2364,3 +2364,70 @@ dd {
 .relay form footer .primary {
   margin-left: auto;
 }
+.human-start form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 14px;
+  margin-top: 16px;
+}
+.human-start label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+}
+.human-start .tick {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 10px;
+  white-space: nowrap;
+}
+.human-start .tick input {
+  width: auto;
+}
+.human-start form input:not([type="checkbox"]),
+.human-start select,
+.human-row > input {
+  padding: 10px 12px;
+  border: 1px solid #dde0ea;
+  border-radius: 10px;
+  background: white;
+}
+.human-start input[type="number"] {
+  width: 90px;
+}
+.human-start .primary {
+  margin-left: auto;
+}
+.consent b {
+  display: block;
+}
+.consent {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #f6f7fb;
+}
+.human-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) minmax(180px, 1fr) 2fr auto;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+.human-row small {
+  display: block;
+}
+@media (max-width: 760px) {
+  .human-row {
+    grid-template-columns: 1fr auto;
+  }
+  .human-row > span,
+  .human-row > input {
+    grid-column: 1;
+  }
+  .human-start .primary {
+    margin-left: 0;
+  }
+}

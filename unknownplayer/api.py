@@ -26,6 +26,7 @@ from .feedback_review import Verdict, feedback_checks, save_verdict
 from .gateway import Subscription, Unavailable
 from .grouping import Groupings
 from .hub import Hub, relay_request
+from .human import Humans, Invitation, Remark
 from .lan import MARK, Lan
 from .patience import ledger
 from .relay import CENTER, USER, Outgoing
@@ -214,6 +215,7 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None, lan_port=
     hub = Hub(db, on_final=groupings.after_task)
     lan = Lan(db, hub, lan_port)
     membership = Membership(root)
+    humans = Humans(db)
 
     async def probe():
         with suppress(Unavailable):
@@ -225,12 +227,14 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None, lan_port=
         if run:
             db.recover()
             groupings.recover()
+            humans.recover()
             jobs = [asyncio.create_task(worker.run()), asyncio.create_task(probe())]
             await lan.restore()
             membership.start()
         try:
             yield
         finally:
+            await humans.close()
             await lan.close()
             await membership.stop()
             for task in jobs:
@@ -383,6 +387,7 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None, lan_port=
             or membership.busy
             or groupings.jobs
             or provider.gate.locked()
+            or humans.busy
             or any(prevents_restart(t) for t in db.tasks())
         ):
             return {"status": "busy"}
@@ -479,6 +484,31 @@ def create_app(root, run=True, *, restart_token=None, on_restart=None, lan_port=
     async def remove_device(key: Identity):
         hub.remove(key)
         return {"devices": hub.devices()}
+
+    @api.get("/v1/human")
+    async def human_records():
+        return humans.view()
+
+    @api.post("/v1/human")
+    async def human_start(item: Invitation):
+        row = humans.start(item)
+        return {"id": row["id"]}
+
+    @api.get("/v1/human/{key}")
+    async def human_record(key: Identity):
+        row = db.find("human", key)
+        if not row:
+            raise HTTPException(404)
+        return row
+
+    @api.post("/v1/human/{key}/why")
+    async def human_why(key: Identity, item: Remark):
+        return {"id": humans.remark(key, item)["id"]}
+
+    @api.post("/v1/human/{key}/delete")
+    async def human_delete(key: Identity):
+        await humans.delete(key)
+        return {"ok": True}
 
     @api.get("/v1/relay")
     async def relay():

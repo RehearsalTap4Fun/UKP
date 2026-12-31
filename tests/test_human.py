@@ -1,0 +1,189 @@
+"""A person's session, played here by a script in a local page. No model, no online game."""
+
+import asyncio
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+from test_runtime import action, page_server
+from test_vision_runtime import run
+
+from unknownplayer.api import create_app
+from unknownplayer.human import Humans, Invitation, Remark
+from unknownplayer.schema import Project
+from unknownplayer.store import Conflict, Store
+from unknownplayer.web import Browser
+
+PAGE = """<style>button{display:block;width:200px;height:60px}</style>
+<input id=n style="display:block;width:200px;height:30px;position:fixed;top:0;left:0">
+<div style="position:fixed;top:40px;left:0;background:#fff">
+<button id=go onclick="this.innerText='欢迎 '+n.value;this.style.background='red'">开始</button>
+<button id=off disabled>挖开 600</button><p id=p>说明文字</p></div>"""
+
+
+def database(folder, url):
+    db = Store(folder)
+    project = db.set_project(
+        Project(id="g", name="g", url=url, version="v1", policy="public", safe=True)
+    )
+    assert project["revision"]
+    return db
+
+
+def session(folder, script, extra=PAGE, **options):
+    async def scenario(url):
+        db = database(folder, url)
+        humans = Humans(db)
+        row = humans.start(
+            Invitation(project="g", person="甲", **options), headless=True
+        )
+        await asyncio.wait_for(humans.session.ready.wait(), 30)
+        await script(humans, humans.session.page)
+        await asyncio.wait_for(humans.job, 30)
+        found = db.find("human", row["id"])
+        db.db.close()
+        return found
+
+    with page_server(extra) as url:
+        return asyncio.run(scenario(url))
+
+
+def test_taps_are_recorded_without_pictures_or_what_was_typed(tmp_path):
+    async def script(humans, page):
+        await page.mouse.click(50, 15)
+        await page.keyboard.type("SecretName")
+        await page.mouse.click(60, 60)
+        await page.wait_for_timeout(1200)
+        await page.mouse.click(60, 60)
+        await page.mouse.click(60, 130)
+        await page.wait_for_timeout(1200)
+        await page.mouse.move(100, 60)
+        await page.mouse.down()
+        await page.mouse.move(180, 70, steps=4)
+        await page.mouse.up()
+        await page.mouse.wheel(0, 100)
+        await page.wait_for_timeout(300)
+        await page.close()
+
+    row = session(tmp_path, script)
+    assert row["state"] == "done" and row["end"] == "left"
+    events = row["events"]
+    assert [e["kind"] for e in events] == [
+        "click",
+        "nickname",
+        "click",
+        "click",
+        "click",
+        "drag",
+        "scroll",
+    ]
+    assert [e["seq"] for e in events] == list(range(1, 8))
+    first, second = events[2], events[3]
+    assert first["target"] == {"text": "开始", "role": "button", "clickable": True}
+    assert first["changed"] is True
+    # Their name comes back on the page, but not into the record.
+    assert second["target"]["text"].strip() == "欢迎"
+    assert events[4]["target"]["clickable"] is False and events[4]["changed"] is False
+    times = [e["at"] for e in events]
+    assert times == sorted(times) and row["seconds"] >= times[-1]
+    assert "SecretName" not in json.dumps(row, ensure_ascii=False)
+    # Neither the store nor its folder keeps anything else about them.
+    assert b"SecretName" not in b"".join(
+        p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()
+    )
+    assert not list(tmp_path.rglob("*.png")) + list(tmp_path.rglob("*.jp*g"))
+
+
+def test_time_in_another_window_is_not_play(tmp_path):
+    async def script(humans, page):
+        tell = humans.session.record
+        source = {"frame": page.main_frame}
+        now = await page.evaluate("Date.now()")
+        await tell(source, {"kind": "away", "time": now - 900})
+        await tell(source, {"kind": "back", "time": now - 100})
+        assert humans.session.away == pytest.approx(0.8, abs=0.01)
+        humans.session.row["minutes"] = 0
+        await page.close()
+
+    assert session(tmp_path, script)["seconds"] < 30
+
+
+def test_one_person_at_a_time_and_consent_can_be_withdrawn_during_play(tmp_path):
+    async def scenario(url):
+        db = database(tmp_path, url)
+        humans = Humans(db)
+        row = humans.start(Invitation(project="g", person="甲"), headless=True)
+        with pytest.raises(Conflict):
+            humans.start(Invitation(project="g", person="乙"), headless=True)
+        await asyncio.wait_for(humans.session.ready.wait(), 30)
+        await humans.session.page.mouse.click(60, 60)
+        humans.remark(row["id"], Remark(why="没意思"))
+        await humans.delete(row["id"])
+        assert not humans.busy and db.all("human") == []
+        with pytest.raises(Conflict):
+            humans.remark(row["id"], Remark(why="x"))
+        db.db.close()
+
+    with page_server(PAGE) as url:
+        asyncio.run(scenario(url))
+
+
+def test_a_simulated_player_describes_the_control_the_same_way(tmp_path):
+    from types import SimpleNamespace
+
+    async def look(url):
+        task = dict(
+            id="t", alias="UPx", build=dict(url=url, width=440, height=820, masks=[])
+        )
+        async with Browser(SimpleNamespace(root=tmp_path), task) as tab:
+            await tab.check(action(x=60 / 440, y=60 / 820))
+            enabled = tab.target
+            await tab.check(action(x=60 / 440, y=130 / 820))
+            disabled = tab.target
+            await tab.check(action(kind="wait"))
+            return enabled, disabled, tab.target
+
+    with page_server(PAGE) as url:
+        enabled, disabled, nothing = asyncio.run(look(url))
+    assert enabled == {"text": "开始", "role": "button", "clickable": True}
+    assert disabled == {"text": "挖开 600", "role": "button", "clickable": False}
+    assert nothing is None
+
+
+def test_a_target_is_stored_but_never_sent_to_the_model(tmp_path):
+    from unknownplayer.gateway import player_context
+
+    task, _, model = run(tmp_path, [dict(kind="click"), dict(kind="stop")])
+    task["events"][0]["target"] = {"text": "PRIVATE", "role": "a", "clickable": True}
+    assert "PRIVATE" not in json.dumps(player_context(task), ensure_ascii=False)
+    assert all("target" not in json.dumps(c) for c in model.contexts)
+
+
+def test_pages_list_records_without_events_and_close_interrupted_ones(tmp_path):
+    db = Store(tmp_path)
+    row = dict(
+        id="h1",
+        project="g",
+        state="playing",
+        events=[dict(seq=1, at=4.5)],
+        seconds=0,
+    )
+    with db.tx():
+        db.put("human", row)
+    Humans(db).recover()
+    assert db.find("human", "h1")["state"] == "error"
+    assert db.find("human", "h1")["seconds"] == 4.5
+    db.db.close()
+    with TestClient(
+        create_app(tmp_path, run=False),
+        base_url="http://127.0.0.1",
+        headers={"x-workbench": "local"},
+    ) as c:
+        listed = c.get("/v1/human").json()
+        assert listed[0]["count"] == 1 and "events" not in listed[0]
+        assert c.get("/v1/human/h1").json()["events"]
+        assert "h1" not in c.get("/v1/state").text
+        bad = dict(project="nope", person="甲")
+        assert c.post("/v1/human", json=bad).status_code == 409
+        assert c.post("/v1/human/h1/delete", json={}).status_code == 200
+        assert c.get("/v1/human").json() == []
