@@ -412,7 +412,7 @@ class Worker:
             self.require(t)
             elapsed = time.monotonic() - started
             looking = a.kind == "look"
-            pace = habits.seconds(t, a, getattr(tab, "target", None))
+            pace = habits.seconds(t, a)
             cost = LOOK_SECONDS if looking else pace or THINK_SECONDS
             # Once a person's thinking would use up the session, send no further input.
             # A request to stop is a non-input and can still be recorded as such.
