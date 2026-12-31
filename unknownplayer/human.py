@@ -324,7 +324,7 @@ class Humans:
             groups.setdefault(r["person"], set()).add(r["group"])
         # Checked over every build: tuning on someone's old session counts too.
         if any(len(g) > 1 for g in groups.values()):
-            raise Conflict("同一个代号用在了两种用途里，请先删掉其中一种的记录")
+            raise Conflict("同一个代号用在了两种用途里，请核对。如果确实是同一个人，验收要另找没参加过的人")
         build = (version, revision)
         here = [r for r in rows if (r["version"], r["revision"]) == build]
         earlier = {r["person"] for r in here if first[r["person"]] != build}
