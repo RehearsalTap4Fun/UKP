@@ -27,7 +27,7 @@ class Invitation(Record):
     project: Identity
     # A code word chosen by the researcher, never a real name.
     person: Name
-    group: Literal["tune", "check"] = "check"
+    group: Literal["tune", "check"] = "tune"
     # Someone who made the game or read a report about it can't stand for a new player.
     insider: bool = False
     minutes: Annotated[int, Field(ge=1, le=120)] = 15
@@ -92,6 +92,7 @@ class Session(Browser):
         self.build = project
         self.w, self.h = project["width"], project["height"]
         self.frame_data = None
+        self.seen = asyncio.Event()
         self.closed = asyncio.Event()
         self.ready = asyncio.Event()
         self.end = "left"
@@ -117,6 +118,16 @@ class Session(Browser):
             self.hidden = None
         if kind == "back" or len(self.row["events"]) >= EVENTS:
             return
+        # A simulated player taps the box and fills it in one action. So does this.
+        last = self.row["events"][-1] if self.row["events"] else None
+        if (
+            kind == "nickname"
+            and last
+            and last["kind"] == "click"
+            and (last["target"] or {}).get("role") in ("input", "textarea")
+        ):
+            last["kind"] = kind
+            return
         event = dict(
             seq=len(self.row["events"]) + 1,
             kind=kind,
@@ -132,7 +143,8 @@ class Session(Browser):
         job.add_done_callback(self.after.discard)
 
     async def settle(self, event, before):
-        with suppress(TimeoutError):
+        # Python 3.10 still has a separate asyncio.TimeoutError.
+        with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self.closed.wait(), SETTLE_SECONDS)
         if before and self.frame_data:
             event["changed"] = change(before, self.frame_data) > 0.003
@@ -146,6 +158,7 @@ class Session(Browser):
     async def picture(self, cdp, item):
         # Held in memory to tell whether a tap changed anything, never written down.
         self.frame_data = b64decode(item["data"])
+        self.seen.set()
         with suppress(Error):
             await cdp.send(
                 "Page.screencastFrameAck", {"sessionId": item["sessionId"]}
@@ -226,6 +239,9 @@ class Session(Browser):
                 await cdp.send(
                     "Page.startScreencast", {"format": "jpeg", "quality": 70}
                 )
+                # Without a first picture the first tap can't be judged.
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.seen.wait(), 3)
                 self.row.update(started=time.time(), state="playing")
                 self.save()
                 self.ready.set()
@@ -233,7 +249,7 @@ class Session(Browser):
                     await asyncio.wait_for(
                         self.closed.wait(), self.row["minutes"] * 60
                     )
-                except TimeoutError:
+                except asyncio.TimeoutError:
                     self.end = "limit"
             finally:
                 self.row["seconds"] = (
@@ -279,6 +295,13 @@ class Humans:
         project = self.db.find("project", item.project)
         if not project or not allowed(project):
             raise Conflict("外发受限或未确认无真实扣款能力")
+        if any(
+            r["project"] == item.project
+            and r["person"] == item.person
+            and r["group"] != item.group
+            for r in self.db.all("human")
+        ):
+            raise Conflict("这个代号已用于另一种用途，同一个人不能两边都算")
         row = dict(
             id=uid(),
             source="human",

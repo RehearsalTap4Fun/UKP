@@ -69,7 +69,6 @@ def test_taps_are_recorded_without_pictures_or_what_was_typed(tmp_path):
     assert row["state"] == "done" and row["end"] == "left"
     events = row["events"]
     assert [e["kind"] for e in events] == [
-        "click",
         "nickname",
         "click",
         "click",
@@ -77,13 +76,13 @@ def test_taps_are_recorded_without_pictures_or_what_was_typed(tmp_path):
         "drag",
         "scroll",
     ]
-    assert [e["seq"] for e in events] == list(range(1, 8))
-    first, second = events[2], events[3]
+    assert [e["seq"] for e in events] == list(range(1, 7))
+    first, second = events[1], events[2]
     assert first["target"] == {"text": "开始", "role": "button", "clickable": True}
     assert first["changed"] is True
     # Their name comes back on the page, but not into the record.
     assert second["target"]["text"].strip() == "欢迎"
-    assert events[4]["target"]["clickable"] is False and events[4]["changed"] is False
+    assert events[3]["target"]["clickable"] is False and events[3]["changed"] is False
     times = [e["at"] for e in events]
     assert times == sorted(times) and row["seconds"] >= times[-1]
     assert "SecretName" not in json.dumps(row, ensure_ascii=False)
@@ -118,6 +117,10 @@ def test_one_person_at_a_time_and_consent_can_be_withdrawn_during_play(tmp_path)
         await asyncio.wait_for(humans.session.ready.wait(), 30)
         await humans.session.page.mouse.click(60, 60)
         humans.remark(row["id"], Remark(why="没意思"))
+        humans.job, playing = None, humans.job
+        with pytest.raises(Conflict, match="两边"):
+            humans.start(Invitation(project="g", person="甲", group="check"))
+        humans.job = playing
         await humans.delete(row["id"])
         assert not humans.busy and db.all("human") == []
         with pytest.raises(Conflict):

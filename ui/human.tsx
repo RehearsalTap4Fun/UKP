@@ -57,7 +57,7 @@ export function HumanPlay({
   const [rows, store] = useState<Human[]>();
   const [person, name] = useState("");
   const [insider, know] = useState(false);
-  const [group, choose] = useState<"tune" | "check">("check");
+  const [group, choose] = useState<"tune" | "check">("tune");
   const [minutes, limit] = useState(15);
   const [error, notify] = useState("");
   async function refresh() {
@@ -90,7 +90,7 @@ export function HumanPlay({
         (r) =>
           r.state === "done" &&
           !r.insider &&
-          r.group === "check" &&
+          r.group === "tune" &&
           r.version === project.version,
       )
       .map((r) => r.person),
@@ -160,8 +160,8 @@ export function HumanPlay({
               value={group}
               onChange={(e) => choose(e.target.value as "tune" | "check")}
             >
+              <option value="tune">找差距</option>
               <option value="check">验收</option>
-              <option value="tune">调参数</option>
             </select>
           </label>
           <label className="tick">
@@ -185,8 +185,8 @@ export function HumanPlay({
         </h2>
         <p>
           版本 {project.version}{" "}
-          的验收人数，每人只算一次。了解游戏的人和调参数用的记录不计入。满 {NEEDED}{" "}
-          人才能判断 AI 玩家像不像真人。
+          用来找差距的人数，每人只算一次，了解游戏的人不计入。满 {NEEDED}{" "}
+          人可以找出 AI 玩家和真人的大差距，要证明「接近真人」还得更多人。
         </p>
         {mine.length === 0 && <small>还没有真人记录。</small>}
         {mine.map((r) => (
@@ -195,7 +195,7 @@ export function HumanPlay({
               <b>{r.person}</b>
               <small>
                 {date(r.started)} · {r.version} ·{" "}
-                {r.group === "tune" ? "调参数" : "验收"}
+                {r.group === "tune" ? "找差距" : "验收"}
                 {r.insider ? " · 了解游戏" : ""}
               </small>
             </div>
