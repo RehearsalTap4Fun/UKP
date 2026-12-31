@@ -2,9 +2,11 @@
 
 import asyncio
 import json
+from contextlib import suppress
 
 import pytest
 from fastapi.testclient import TestClient
+from playwright.async_api import Error
 from test_runtime import action, page_server
 from test_vision_runtime import run
 
@@ -91,6 +93,88 @@ def test_taps_are_recorded_without_pictures_or_what_was_typed(tmp_path):
         p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()
     )
     assert not list(tmp_path.rglob("*.png")) + list(tmp_path.rglob("*.jp*g"))
+
+
+def test_taps_beside_a_shrunk_game_are_not_taps_in_it(tmp_path):
+    async def script(humans, page):
+        w, h = await page.evaluate("[innerWidth, innerHeight]")
+        # Raw input is given in screen pixels; the page divides them by the scale.
+        scale = humans.session.row["scale"]
+        cdp = await page.context.new_cdp_session(page)
+
+        async def tap(x, y, to=None):
+            for kind, (a, b) in (("mousePressed", (x, y)), ("mouseReleased", to or (x, y))):
+                await cdp.send(
+                    "Input.dispatchMouseEvent",
+                    dict(
+                        type=kind,
+                        x=a * scale,
+                        y=b * scale,
+                        button="left",
+                        clickCount=1,
+                    ),
+                )
+
+        await page.evaluate(
+            """() => {
+                window.outside = 0;
+                addEventListener('pointerdown', e => {
+                    if (e.clientX >= innerWidth || e.clientY >= innerHeight) outside++;
+                }, true);
+            }"""
+        )
+        await tap(w + 90, 60)
+        await tap(w + 90, 60, (60, 60))
+        await tap(60, h + 40)
+        await cdp.send(
+            "Input.dispatchMouseEvent",
+            dict(
+                type="mouseWheel",
+                x=(w + 90) * scale,
+                y=60 * scale,
+                deltaX=0,
+                deltaY=80,
+            ),
+        )
+        await page.wait_for_timeout(200)
+        seen.append(await page.evaluate("outside"))
+        await tap(w - 2, 60)
+        await page.wait_for_timeout(200)
+        await page.close()
+
+    seen = []
+    events = session(tmp_path, script)["events"]
+    assert seen[0] == 3, "the page never saw the outside taps, so this proves nothing"
+    assert len(events) == 1 and 0.99 < events[0]["x"] < 1
+
+
+def test_time_limit_ends_normally(tmp_path, monkeypatch):
+    monkeypatch.setattr("unknownplayer.human.MINUTE", 1)
+
+    async def script(humans, page):
+        pass
+
+    row = session(tmp_path, script, minutes=1)
+    assert (row["state"], row["end"]) == ("done", "limit")
+    assert row["seconds"] >= 0.5
+
+
+@pytest.mark.parametrize("how", ["crash", "browser"])
+def test_losing_the_browser_is_not_leaving(tmp_path, how):
+    async def script(humans, page):
+        await page.mouse.click(60, 60)
+        await page.wait_for_timeout(100)
+        if how == "crash":
+            with suppress(Error):
+                await page.goto("chrome://crash")
+        else:
+            cdp = await page.context.browser.new_browser_cdp_session()
+            with suppress(Error):
+                await cdp.send("Browser.crash")
+
+    row = session(tmp_path, script)
+    assert (row["state"], row["end"]) == ("error", "error")
+    assert row["detail"] and len(row["events"]) == 1
 
 
 def test_time_in_another_window_is_not_play(tmp_path):

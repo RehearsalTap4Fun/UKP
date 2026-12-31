@@ -21,6 +21,7 @@ from .web import TARGET, Browser, change
 
 SETTLE_SECONDS = 0.9  # the same wait as Browser.send before judging a change
 EVENTS = 5000
+MINUTE = 60
 
 
 class Invitation(Record):
@@ -52,9 +53,11 @@ WATCH = (
         return row;
     };
     const place = e => ({x: e.clientX/innerWidth, y: e.clientY/innerHeight});
+    // Beside a shrunk view there is window left over. A tap there isn't part of the game.
+    const inside = e => e.clientX>=0 && e.clientY>=0 && e.clientX<innerWidth && e.clientY<innerHeight;
     let down = null, wheel = 0, filled = null;
     addEventListener('pointerdown', e => {
-        if (e.isTrusted && e.button===0) down = {...place(e), target: describe(e.target), px: [e.clientX, e.clientY]};
+        if (e.isTrusted && e.button===0 && inside(e)) down = {...place(e), target: describe(e.target), px: [e.clientX, e.clientY]};
     }, true);
     addEventListener('pointerup', e => {
         if (!e.isTrusted || !down) return;
@@ -65,8 +68,9 @@ WATCH = (
     }, true);
     addEventListener('pointercancel', () => { down = null; }, true);
     addEventListener('wheel', e => {
+        if (!e.isTrusted || !inside(e)) return;
         const now = Date.now();
-        if (e.isTrusted && now-wheel > 400) tell({...place(e), kind: 'scroll', target: null});
+        if (now-wheel > 400) tell({...place(e), kind: 'scroll', target: null});
         wheel = now;
     }, {capture: true, passive: true});
     addEventListener('input', e => {
@@ -96,9 +100,20 @@ class Session(Browser):
         self.closed = asyncio.Event()
         self.ready = asyncio.Event()
         self.end = "left"
+        self.finished = False  # we are closing the browser ourselves
         self.away = 0.0
         self.hidden = None
         self.after = set()
+
+    def broke(self, detail):
+        """Losing the page isn't a decision to leave."""
+        self.end = "error"
+        self.row["detail"] = detail
+        self.closed.set()
+
+    def lost(self):
+        if not self.finished:
+            self.broke("浏览器整个退出，分不清是不是主动离开")
 
     def clock(self, now):
         idle = now - self.hidden if self.hidden else 0
@@ -224,7 +239,10 @@ class Session(Browser):
                 self.page = page = await context.new_page()
                 context.on("page", lambda extra: extra.close())
                 page.on("close", lambda _: self.closed.set())
-                browser.on("disconnected", lambda _: self.closed.set())
+                page.on("crash", lambda _: self.broke("页面崩溃"))
+                # Closing the window leaves the browser connected, so this is a failure
+                # or someone quitting the whole browser: not clearly a decision to leave.
+                browser.on("disconnected", lambda _: self.lost())
                 cdp = await context.new_cdp_session(page)
                 await self.fit(page, cdp)
                 response = await page.goto(
@@ -247,7 +265,7 @@ class Session(Browser):
                 self.ready.set()
                 try:
                     await asyncio.wait_for(
-                        self.closed.wait(), self.row["minutes"] * 60
+                        self.closed.wait(), self.row["minutes"] * MINUTE
                     )
                 except asyncio.TimeoutError:
                     self.end = "limit"
@@ -257,6 +275,9 @@ class Session(Browser):
                 )
                 self.closed.set()
                 await asyncio.gather(*self.after, return_exceptions=True)
+                # When the browser dies the page goes first, by a few milliseconds.
+                await asyncio.sleep(0.3)
+                self.finished = True
                 with suppress(Error):
                     await browser.close()
 
@@ -325,7 +346,8 @@ class Humans:
         row = session.row
         try:
             await session.play(headless)
-            row.update(state="done", end=session.end)
+            state = "error" if session.end == "error" else "done"
+            row.update(state=state, end=session.end)
         except asyncio.CancelledError:
             row.update(state="error", end="error")
             raise

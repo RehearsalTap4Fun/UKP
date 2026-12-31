@@ -246,19 +246,39 @@ class Worker:
             )
         self.db.save(t)
 
+    @staticmethod
+    async def only_typed(t, tab, folder):
+        """A name typed but never submitted made no save. Reloading only cleared the box."""
+        inputs = [e for e in t["events"] if e.get("input_sent")]
+        typed = None
+        # Typing it again after an earlier reload is still only typing.
+        while inputs and inputs[-1]["kind"] == "nickname":
+            typed = inputs.pop()
+        if not typed or any(e["kind"] == "nickname" for e in inputs):
+            return False
+        before = folder / typed["before"]
+        return (
+            before.is_file()
+            and change(before.read_bytes(), await tab.frame()) < 0.05
+        )
+
     async def play(self, t, tab, folder):
         gaze = Gaze(t["vision_seed"], t["player"]["reading"]) if limited(t) else None
         input_png = None
         scene_start = len(t["events"]) + 1
+        hiccup = False
         # A resumed browser must be able to restore a compatible state.
         if t["events"]:
             old = folder / t["events"][-1]["after"]
             if await tab.same_player():
                 t.update(verified_at=time.time(), check_alias=True)
-            elif t.get("check_alias") or any(
-                e["kind"] == "nickname" for e in t["events"]
+            elif t.get("check_alias") or (
+                any(e["kind"] == "nickname" for e in t["events"])
+                and not await self.only_typed(t, tab, folder)
             ):
                 raise Unavailable("device", "原存档身份尚未确认，已停止输入")
+            elif any(e["kind"] == "nickname" for e in t["events"]):
+                pass  # checked just above: still the opening page, nothing to restore
             elif not old.exists() or change(old.read_bytes(), await tab.frame()) > 0.18:
                 raise Unavailable(
                     "device", "重新加载后的现场与存档差异较大，请复核进度"
@@ -316,7 +336,7 @@ class Worker:
                     can_look=t["allow_look"] and view.looks < MAX_LOOKS,
                 )
             t.update(preview=before.name, observed=time.time())
-            if not t.get("skipped"):
+            if not t.get("skipped") and not hiccup:
                 t["message"] = "正在观察画面"
             self.db.save(t)
             self.live[t["id"]] = (first, time.time())
@@ -324,6 +344,15 @@ class Worker:
             deciding = time.monotonic()
             try:
                 a = await self.model.decide(t, decision_image)
+                hiccup = False
+            except Unavailable as exc:
+                # One passing failure of the model shouldn't reload the game: that drops
+                # whatever was open or half typed. Look again and ask once more.
+                if exc.cause != "retry" or hiccup:
+                    raise
+                hiccup = True
+                t["message"] = "模型暂时没有回应，正在重新观察"
+                continue
             finally:
                 stream.cancel()
                 with suppress(asyncio.CancelledError):
