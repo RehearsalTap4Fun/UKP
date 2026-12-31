@@ -813,6 +813,11 @@ def test_report_hears_every_complaint_and_knows_what_the_player_missed(tmp_path)
     # Only a long loss counts, not the usual wait for the model.
     late = [e["seq"] for e in t["events"] if unseen_seconds(t, e)]
     assert late == [40] and unseen_seconds(t, t["events"][39]) == 167
+    # Waiting for a tap to settle is already part of executing it.
+    e = t["events"][39]
+    e["timing_ms"].update(execution=1900, settle=1800, readback=100)
+    e["time"] = t["events"][38]["time"] + 13 + 20
+    assert unseen_seconds(t, e) == 20
     # An older record without these fields still gets a report.
     for e in t["events"]:
         del e["bother"], e["timing_ms"], e["time"]

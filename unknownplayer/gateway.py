@@ -89,7 +89,9 @@ def unseen_seconds(t, event):
     timing = event.get("timing_ms")
     if not timing or not event.get("time") or not before.get("time"):
         return 0
-    known = sum(v for v in timing.values() if v) / 1000
+    # "settle" is part of "execution" and "simulated" isn't real time.
+    parts = ("capture", "inference", "preflight", "execution", "readback")
+    known = sum(timing.get(k) or 0 for k in parts) / 1000
     gap = round(event["time"] - before["time"] - known)
     return gap if gap >= UNSEEN_SECONDS else 0
 
