@@ -43,7 +43,8 @@ def seconds(task, action):
         return None
     events = task["events"]
     # Looking again is part of the same moment. Waiting, scrolling or coming back
-    # to a save is not: the next tap is a fresh decision.
+    # to a save is not: the next tap is a fresh decision. A tap that was held back
+    # never becomes an event, so it doesn't break a run of taps either.
     now = [e for e in events[task.get("prior_steps") or 0 :] if e["kind"] != "look"]
     last = now[-1] if now else None
     if action.kind == "scroll":

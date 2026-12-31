@@ -34,7 +34,8 @@ def unanswered(before, event):
 
 def step_changes(events, start=0, *, per_input=False):
     """Yield (event, [(points, reason)]). Judgements made at a step concern the one before."""
-    played = 0.0
+    # Whole milliseconds: added as floats, 0.1 s steps reach 15 s one step late.
+    played = 0
     charged = 0
     silent = blocked = bothered = False
     before = pending = None
@@ -42,8 +43,8 @@ def step_changes(events, start=0, *, per_input=False):
     for e in events[start:]:
         changes = []
         # Runs recorded before play time was separated have no usable time of their own.
-        played += e.get("played", THINK_SECONDS + 1)
-        due = int(played // SECONDS_PER_POINT)
+        played += round(1000 * e.get("played", THINK_SECONDS + 1))
+        due = played // (1000 * SECONDS_PER_POINT)
         if due > charged:
             changes.append((charged - due, "时间"))
             charged = due

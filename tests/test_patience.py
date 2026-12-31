@@ -26,6 +26,12 @@ def test_time_costs_one_point_every_fifteen_seconds():
     assert leave is None and rows[-1]["left"] == 10
 
 
+def test_short_steps_are_charged_when_they_reach_fifteen_seconds():
+    # 150 float additions of 0.1 stop just short of 15.
+    rows, _ = replay([step(i, played=0.1) for i in range(1, 151)], 12)
+    assert points(rows)[-1] == [-1] and not any(points(rows)[:-1])
+
+
 def test_no_response_escalates_and_blockage_is_charged_once():
     events = [
         step(1, played=0),
