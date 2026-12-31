@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import RLock
 
 from .schema import TEMPLATES, ExecutionSettings, Project, uid
+from .vision import PERSONAL_FEEDBACK, available, compatible, limited
 
 
 class Conflict(Exception):
@@ -168,10 +169,25 @@ class Store:
                     or (self.valid(task) and task["project"] == project["id"])
                 )
             )
+            if permit and task and kind == "decision":
+                stored = self.get(task["id"])
+                permit = task.get("vision_policy", "full") == stored.get(
+                    "vision_policy", "full"
+                )
+                if limited(stored):
+                    permit = bool(
+                        permit
+                        and task.get("feedback_source") == stored.get("feedback_source")
+                        and frames == 1
+                        and task.get("decision_view")
+                        and dump(task["decision_view"])
+                        == dump(stored.get("decision_view"))
+                    )
             row = dict(
                 id=uid(),
                 time=time.time(),
                 revision=project["revision"],
+                vision_policy=task.get("vision_policy", "full") if task else None,
                 kind=kind,
                 frames=frames,
                 provider=provider,
@@ -290,6 +306,8 @@ class Store:
                 for k in ("before", "after")
             ):
                 raise Conflict("缺少检查点或回放帧，不能沿用存档")
+            if limited(t) and not all(available(folder, e) for e in t["events"]):
+                raise Conflict("缺少历史个人视图，不能沿用存档")
             try:
                 storage = json.loads(state.read_text(encoding="utf8"))
                 if not isinstance(storage, dict) or not (
@@ -309,6 +327,9 @@ class Store:
         for event in old["events"]:
             for k in ("before", "after"):
                 shutil.copyfile(src / event[k], dst / event[k])
+            if limited(old):
+                name = event["vision"]["file"]
+                shutil.copyfile(src / name, dst / name)
         sessions = self.root / "sessions"
         old_state = sessions / (old["id"] + ".json")
         shutil.copyfile(old_state, sessions / (new["id"] + ".json"))
@@ -377,6 +398,32 @@ class Store:
                     raise Conflict("原档续玩必须保持原玩家策略")
                 policy = inherited.pop()
             raw["player_policy"] = policy
+            vision = item.vision_policy or "full"
+            look = item.allow_look if item.allow_look is not None else vision != "full"
+            if previous:
+                modes = {
+                    (t.get("vision_policy", "full"), t.get("allow_look", False))
+                    for t in previous.values()
+                }
+                if len(modes) != 1:
+                    raise Conflict("续玩玩家的原视野设置不一致")
+                vision, look = modes.pop()
+                if item.vision_policy not in (None, vision) or item.allow_look not in (
+                    None,
+                    look,
+                ):
+                    raise Conflict("原档续玩必须保持原视野和再看设置")
+            if vision != "full" and not self.settings()["limited_vision_enabled"]:
+                raise Conflict("有限视野实验已关闭，请先启用再发布")
+            raw.update(vision_policy=vision, allow_look=look)
+            if limited(raw) and policy == "feedback-v1":
+                # A missing marker on a published task means the earlier, calibrated
+                # personal-image check. Continuing a save must preserve that contract.
+                sources = {t.get("feedback_source") for t in previous.values()}
+                if previous and sources not in ({None}, {PERSONAL_FEEDBACK}):
+                    raise Conflict("续玩玩家的反馈版本不一致")
+                if not previous or sources == {PERSONAL_FEEDBACK}:
+                    raw["feedback_source"] = PERSONAL_FEEDBACK
             now = time.time()
             raw.update(created=now, build=project, owner="local", revision=1)
             self.put("plan", raw)
@@ -391,6 +438,8 @@ class Store:
                     id=uid(),
                     plan=item.id,
                     player_policy=policy,
+                    vision_policy=vision,
+                    allow_look=look,
                     project=item.project,
                     build=project,
                     player=player,
@@ -426,6 +475,12 @@ class Store:
                     first_intent=None,
                     stale=0,
                 )
+                if vision != "full":
+                    task["required"].append(vision)
+                    task["vision_seed"] = uid()
+                if raw.get("feedback_source"):
+                    task["feedback_source"] = raw["feedback_source"]
+                    task["required"].append(raw["feedback_source"])
                 if item.source:
                     self.inherit(previous[player["id"]], task)
                 self.put("task", task)
@@ -477,7 +532,9 @@ class Store:
             ):
                 return None
             for t in tasks:
-                if not set(t.get("required", ["web"])).issubset(capabilities):
+                if not compatible(t, capabilities):
+                    continue
+                if limited(t) and not self.settings()["limited_vision_enabled"]:
                     continue
                 if t["state"] != "queued" or not allowed(t["build"]):
                     continue
@@ -576,6 +633,8 @@ class Store:
                     or t["build"]["masks"] != p["masks"]
                 ):
                     raise Conflict("数据边界已变更，请按新策略另建计划")
+                if t.get("cause") == "consecutive_skips":
+                    t.pop("skipped", None)
                 t.update(state="queued", message="", cause="", build=p, stale=0)
             else:
                 raise Conflict("当前状态不支持此操作")
@@ -604,7 +663,11 @@ class Store:
         """Commit a single matching receipt without ever undoing a concurrent stop."""
         with self.tx():
             cur = self.get(t["id"])
-            if not self.owns(t, cur) or (cur["pending"] or {}).get("id") != action_id:
+            if (
+                not self.owns(t, cur)
+                or cur["lease"]["expires"] <= time.time()
+                or (cur["pending"] or {}).get("id") != action_id
+            ):
                 raise Conflict("执行代号或动作回执失效")
             if t["events"][-1]["id"] != action_id or len(cur["events"]) + 1 != len(
                 t["events"]

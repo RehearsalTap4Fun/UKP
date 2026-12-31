@@ -1,6 +1,7 @@
 import asyncio
 import time
 
+import pytest
 from test_runtime import Fake, page_server, start
 
 from unknownplayer.patience import budget, ledger, replay
@@ -60,6 +61,125 @@ def test_one_reward_over_several_screens_counts_once():
     gains = ["大进展", "大进展", "小进展", "无", "大进展"]
     events = [step(i, played=0, gain=x) for i, x in enumerate(gains, 1)]
     assert points(replay(events, 12)[0]) == [[3], [], [1], [], [3]]
+
+
+@pytest.mark.parametrize("looks", [0, 1, 2])
+@pytest.mark.parametrize(
+    "judgment, expected",
+    [
+        ({"gain": "大进展"}, [3]),
+        ({"gain": "小进展"}, [1]),
+        ({"issue": "游戏阻碍"}, [-2]),
+        ({"issue": "游戏阻碍", "last_result": "没反应"}, [-1, -2]),
+    ],
+)
+def test_first_settlement_credits_the_input_even_on_a_look(looks, judgment, expected):
+    def event(seq, kind, **fields):
+        return step(
+            seq,
+            id=f"e{seq}",
+            kind=kind,
+            input_sent=kind == "click",
+            player="p",
+            attempt=1,
+            vision={"file": "view.png"},
+            played=0,
+            **fields,
+        )
+
+    events = [event(1, "click")]
+    if looks == 2:
+        events.append(event(2, "look", last_result="不确定"))
+    events.append(
+        event(
+            len(events) + 1, "look" if looks else "wait", response_to="e1", **judgment
+        )
+    )
+    events.append(event(len(events) + 1, "look", response_to="e1", **judgment))
+    rows, _ = replay(events, 12)
+    assert points(rows) == [[]] * max(1, looks) + [expected, []]
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [("look", "wait"), ("wait", "look"), ("wait", "wait"), ("look", "look")],
+)
+@pytest.mark.parametrize(
+    "earlier,later,expected",
+    [
+        ("小进展", "无", [[1], []]),
+        ("小进展", "小进展", [[1], []]),
+        ("小进展", "大进展", [[1], [2]]),
+        ("大进展", "小进展", [[3], []]),
+    ],
+)
+def test_unsettled_gain_credits_only_the_increase_for_one_input(
+    tmp_path, first, second, earlier, later, expected
+):
+    from test_vision_runtime import response, run
+
+    initial = response(first, "不确定", gain=earlier).model_copy(
+        update={"prior_evidence": "看到奖励"}
+    )
+    final = response(second, "有效果", gain=later).model_copy(
+        update={"prior_result": "met", "prior_evidence": "确认奖励"}
+    )
+    task, _, _ = run(
+        tmp_path, [response("click", "无"), initial, final, response("stop", "无")]
+    )
+    assert task["state"] == "done", task["message"]
+    original, early, late, _ = task["events"]
+    assert early["feedback"]["result"] == "unknown" and "response_to" not in early
+    assert late["response_to"] == original["id"]
+    assert [early["gain"], late["gain"]] == [earlier, later]
+    assert points(ledger(task)["steps"]) == [[], *expected, []]
+
+
+def test_gain_follows_the_previous_input_even_when_the_reply_sends_another(tmp_path):
+    from test_vision_runtime import response, run
+
+    task, _, _ = run(
+        tmp_path,
+        [
+            response("click", "无"),
+            response("wait", "不确定", gain="小进展"),
+            response("click", "有效果", gain="大进展"),
+            response("stop", "有效果", gain="大进展"),
+        ],
+    )
+    first, _, another, last = task["events"]
+    assert (
+        another["response_to"] == first["id"] and last["response_to"] == another["id"]
+    )
+    assert points(ledger(task)["steps"]) == [[], [1], [2], [3]]
+    # Old releases keep their consecutive-screen discount.
+    assert points(ledger({**task, "feedback_source": None})["steps"]) == [
+        [],
+        [1],
+        [3],
+        [],
+    ]
+    # A malformed or foreign reference cannot claim an earlier gain.
+    task["events"][1]["feedback"]["event_id"] = "elsewhere"
+    assert points(ledger(task)["steps"]) == [[], [], [3], [3]]
+
+
+def test_feedback_gain_keeps_prior_deduction_order_and_patience_cap(tmp_path):
+    from test_vision_runtime import response, run
+
+    task, _, _ = run(
+        tmp_path,
+        [
+            response("click", "无"),
+            response("look", "没反应", gain="小进展", issue="游戏阻碍"),
+            response("stop", "无"),
+        ],
+    )
+    result = ledger(task)
+    assert points(result["steps"]) == [[], [-1, -2, 1], []]
+    assert result["left"] == result["max"] - 2
+    # Programmatic estimates for all patience profiles use the same gain rule.
+    assert result["others"] == ledger({**task, "feedback_source": None})["others"]
 
 
 def test_ledger_compares_types_and_restarts_on_continuation():

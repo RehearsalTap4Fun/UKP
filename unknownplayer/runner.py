@@ -21,6 +21,7 @@ from .hub import PROTOCOL
 from .launcher import try_lock
 from .schema import ExecutionSettings
 from .store import FINAL, Conflict, Store, dump
+from .vision import VERSION, available, compatible, view_files, views
 from .worker import Worker
 
 log = logging.getLogger(__name__)
@@ -90,8 +91,22 @@ class Runner:
         game = self.games.get(project["id"])
         return {**project, "url": game["url"]} if game else project
 
+    def capabilities(self):
+        capabilities = set(self.worker.adapter.capabilities)
+        if not self.db.settings()["limited_vision_enabled"]:
+            capabilities.discard(VERSION)
+        return sorted(capabilities)
+
     def adopt(self, task, plan):
         if self.db.find("task", task["id"]):
+            return
+        if (
+            not compatible(task, self.capabilities())
+            or task.get("feedback_source") != plan.get("feedback_source")
+            or task.get("vision_policy", "full") != plan.get("vision_policy", "full")
+            or task.get("allow_look", False) != plan.get("allow_look", False)
+        ):
+            log.warning("设备不支持任务所需能力或视野设置不一致，未接收任务")
             return
         build = self.localized(task["build"])
         provider = self.db.settings()["provider"]
@@ -127,6 +142,7 @@ class Runner:
             games={k: v["version"] for k, v in self.games.items()},
             status=dict(
                 provider=settings["provider"],
+                capabilities=self.capabilities(),
                 subscription=self.model.status,
                 budget_usd=settings["budget_usd"],
                 spent_usd=self.db.spent(),
@@ -162,17 +178,27 @@ class Runner:
         note = self.note(task["id"])
         if note["closed"]:
             return
-        shown = {k: v for k, v in task.items() if k not in ("lease", "alias")}
+        shown = {
+            k: v for k, v in task.items() if k not in ("lease", "alias", "vision_seed")
+        }
+        folder = self.db.root / "frames" / task["id"]
+        personal = view_files(task)
+        missing = {
+            v["file"] for v in views(task) if not available(folder, {"vision": v})
+        }
+        if personal:
+            missing.update(name for name in personal if not (folder / name).is_file())
+            shown["missing_views"] = sorted(missing)
         mark = sha256(dump([shown, note["ack"]]).encode("utf8")).hexdigest()
         if mark == note["digest"]:
             return
         path = "tasks/" + task["id"]
-        folder = self.db.root / "frames" / task["id"]
         names = {e[k] for e in task["events"] for k in ("before", "after")}
+        names.update(personal)
         # A frame is overwritten when a decision is repeated, so names aren't enough.
         for name in sorted(names | {task["preview"]} - {None}):
             file = folder / name
-            if not file.is_file():
+            if name in missing or not file.is_file() or file.is_symlink():
                 continue
             stat = file.stat()
             version = f"{stat.st_size}:{stat.st_mtime_ns}"
@@ -250,7 +276,9 @@ class Runner:
 def save_private(path, data):
     temp = path.with_suffix(".new")
     temp.unlink(missing_ok=True)
-    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+    with os.fdopen(
+        os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
+    ) as f:
         json.dump(data, f)
     temp.replace(path)
 

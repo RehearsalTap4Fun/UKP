@@ -4,6 +4,8 @@ from collections import Counter
 from statistics import mean
 
 from .schema import DIMENSIONS
+from .vision import available as view_available
+from .vision import limited
 
 
 def discovery(rows):
@@ -44,21 +46,37 @@ TIMINGS = ("capture", "inference", "preflight", "execution", "settle", "readback
 def segment_stats(t):
     """Measured costs are scoped to this run. Settlement is part of execution."""
     events = segment(t)
+    first = next(
+        (e for e in events if e.get("kind") == "click" and e.get("input_sent", True)),
+        None,
+    )
+    point = (
+        {k: first.get(k) for k in ("seq", "x", "y", "outside_clear")} if first else None
+    )
+    intent = next(
+        (
+            r
+            for r in t.get("rejections", [])
+            if r.get("kind") == "click"
+            and (not first or r["decision"] < first.get("decision", first["seq"]))
+        ),
+        None,
+    )
     timing = {}
     for key in TIMINGS:
         values = [(e.get("timing_ms") or {}).get(key) for e in events]
         timing[key] = sum(values) if values and None not in values else None
     timing["simulated"] = None
     results = Counter()
-    for index, following in enumerate(t["events"][1:]):
-        if (
-            following["seq"] > t.get("prior_steps", 0) + 1
-            and assessment(t, index) == "assessed"
-        ):
-            results[following["feedback"]["result"]] += 1
-    opportunities = (
-        max(0, len(events) - 1) if t.get("player_policy") == "feedback-v1" else 0
-    )
+    opportunities = 0
+    if t.get("player_policy") == "feedback-v1":
+        for event in events[:-1]:
+            if limited(t) and not event.get("input_sent"):
+                continue
+            opportunities += 1
+            following = feedback_event(t, event["seq"] - 1)
+            if following:
+                results[following["feedback"]["result"]] += 1
     return dict(
         feedback=dict(
             opportunities=opportunities,
@@ -68,6 +86,10 @@ def segment_stats(t):
             unknown=results["unknown"],
         ),
         steps=len(events),
+        decisions=len(events) + t.get("skipped_count", 0) + int("cutoff_ms" in t),
+        looks=sum(e.get("kind") == "look" for e in events),
+        first_click=point,
+        first_intent_point=({"x": intent["x"], "y": intent["y"]} if intent else point),
         seconds=round(t["seconds"] - t.get("prior_seconds", 0), 2),
         first_intent=segment_intent(t),
         inputs=sum(
@@ -87,31 +109,72 @@ def segment_stats(t):
     )
 
 
+def feedback_event(t, index):
+    """Match one receipt to its input. A provisional observation may be clarified."""
+    if t.get("player_policy") != "feedback-v1" or not 0 <= index < len(t["events"]):
+        return None
+    event = t["events"][index]
+    player = t["player"]["id"]
+    if (
+        not event.get("id")
+        or event.get("seq") != index + 1
+        or event.get("player", player) != player
+        or event.get("outcome") != "observed"
+        or event.get("forced_continue")
+        or event.get("issue") == "执行异常"
+        or event["seq"] == t.get("prior_steps")
+        or (limited(t) and not event.get("input_sent"))
+    ):
+        return None
+    candidate = None
+    for i in range(index + 1, len(t["events"])):
+        following = t["events"][i]
+        if (
+            following.get("segment_start")
+            or following.get("seq") != i + 1
+            or following.get("attempt") != event.get("attempt")
+            or following.get("player", player) != player
+            or following.get("outcome") != "observed"
+        ):
+            break
+        fb = following.get("feedback") or {}
+        if (
+            fb.get("event_id") == event["id"]
+            and fb.get("event") == event["seq"]
+            and fb.get("result") in ("met", "unmet", "unknown")
+        ):
+            candidate = following
+            if fb["result"] != "unknown":
+                break
+        if (
+            not limited(t)
+            or following.get("input_sent")
+            or following.get("response_to")
+            or following.get("forced_continue")
+        ):
+            break
+    return candidate
+
+
+def carries_feedback(t, event):
+    ref = (event.get("feedback") or {}).get("event")
+    return type(ref) is int and feedback_event(t, ref - 1) is event
+
+
 def assessment(t, index):
-    """The next receipt, never the click or its changed pixels, carries feedback."""
+    """Only the player's own validated receipt can resolve the outcome."""
     if t.get("player_policy") != "feedback-v1":
         return "legacy"
     event = t["events"][index]
+    if limited(t) and not event.get("input_sent"):
+        return "not_applicable"
     if event["seq"] == t.get("prior_steps"):
         return "unassessed_terminal"
     if index + 1 < len(t["events"]):
         following = t["events"][index + 1]
         if following.get("segment_start"):
             return "unassessed_terminal"
-        feedback = following.get("feedback") or {}
-        player = t["player"]["id"]
-        if (
-            event.get("id")
-            and feedback.get("event_id") == event["id"]
-            and feedback.get("event") == event["seq"]
-            and feedback.get("result") in ("met", "unmet", "unknown")
-            and following["seq"] == event["seq"] + 1
-            and following.get("attempt") == event.get("attempt")
-            and following.get("player", player) == event.get("player", player) == player
-            and following.get("outcome") == event.get("outcome") == "observed"
-            and not event.get("forced_continue")
-            and event.get("issue") != "执行异常"
-        ):
+        if feedback_event(t, index):
             return "assessed"
         return "discontinuous"
     if t.get("finish") or t["state"] in ("done", "cancelled", "failed"):
@@ -132,6 +195,7 @@ def review_plan(t, folder):
         e["seq"]: e
         for e in events
         if e.get("outcome") == "observed"
+        and (not limited(t) or view_available(folder, e))
         and all((folder / e[side]).is_file() for side in ("before", "after"))
     }
     focus = []
@@ -166,6 +230,11 @@ def review_plan(t, folder):
         text.add(extra)
     # Include the following self-report even for a turning point in a long run.
     text.update(i + 1 for i in paired if i + 1 <= events[-1]["seq"])
+    if limited(t):
+        for i in paired:
+            judged = feedback_event(t, i - 1)
+            if judged:
+                text.add(judged["seq"])
     text.update(e["seq"] for e in events[:3])
     for e in reversed(events):
         if len(text) >= 48:
@@ -185,7 +254,11 @@ def evidence(t, root):
         sent = e["seq"] in text
         before = e["before"] in frames
         after = e["after"] in frames
-        if not exists or e.get("outcome") != "observed":
+        if (
+            not exists
+            or e.get("outcome") != "observed"
+            or (limited(t) and not view_available(folder, e))
+        ):
             status = "missing"
         elif review is None and "player_policy" not in t:
             status = "legacy"
@@ -234,7 +307,7 @@ def validate_report(t, report, root):
     )
     missing = [r["event"] for r in rows if r["review_status"] == "missing"]
     return {
-        **report,
+        **{k: v for k, v in report.items() if k != "feedback_checks"},
         "evidence": rows,
         "reviewed": [r["event"] for r in rows if r["review_status"] == "paired"],
         "scores": list(scores.values()),
@@ -278,6 +351,18 @@ def repetitions(tasks):
 def comparison(tasks):
     unique = {t["player"]["id"]: t for t in tasks}
     ready = [t for t in unique.values() if t.get("report") and t["state"] == "done"]
+    first_clicks = dict(inside=0, outside=0, none=0, full=0, unknown=0)
+    for t in ready:
+        click = (t.get("segment") or segment_stats(t)).get("first_click")
+        if click is None:
+            key = "none"
+        elif not limited(t):
+            key = "full"
+        elif click.get("outside_clear") is None:
+            key = "unknown"
+        else:
+            key = "outside" if click["outside_clear"] else "inside"
+        first_clicks[key] += 1
     scores = []
     for name in DIMENSIONS:
         entries = [
@@ -324,6 +409,7 @@ def comparison(tasks):
         for t in unique.values()
     ]
     return dict(
+        first_clicks=first_clicks,
         repetitions=repetitions(ready),
         count=len(ready),
         observed=sum(bool(segment(t)) for t in ready),
@@ -367,6 +453,14 @@ def markdown(plan, tasks):
         "missing": "文件或回执缺失",
         "omitted": "未送审",
     }
+    status_text = {"new": "新出现", "existing": "原本就有", "unknown": "无法核对"}
+    reaction = {
+        "changed": "落点附近有变化",
+        "unchanged": "未见局部变化",
+        "unknown": "无法核对",
+    }
+    goal = {"met": "达成", "unmet": "未达成", "unknown": "未确认"}
+    cause = {"yes": "是", "no": "否", "unknown": "未确认"}
     results = {"met": "符合预期", "unmet": "预期落空", "unknown": "结果不明"}
     progress = {
         "closer": "更接近目标",
@@ -395,6 +489,14 @@ def markdown(plan, tasks):
         f"本段有退出意愿 {group['intentions']}/{group['observed'] or '—'} 人。分母仅包括本段有回执的已完成报告，未观测 {group['total'] - group['observed']} 人。",
         "",
     ]
+    if limited(plan):
+        clicks = group["first_clicks"]
+        lines.extend(
+            [
+                f"已完成报告的本段首次实际点击　清晰区内 {clicks['inside']}，区外 {clicks['outside']}，无点击 {clicks['none']}，位置未知 {clicks['unknown']}。每人最多计一次。",
+                "",
+            ]
+        )
     for s in group["scores"]:
         entries = "，".join(
             f"{safe(x['player'])} {x['score']} 分（#{x['event']}）"
@@ -446,6 +548,37 @@ def markdown(plan, tasks):
                 "",
             ]
         )
+        if limited(task):
+            first = stats["first_click"]
+            landing = "无实际点击"
+            if first:
+                quality = {True: "落点未看清", False: "清晰区内", None: "位置未知"}[
+                    first["outside_clear"]
+                ]
+                landing = f"首次实际点击 #{first['seq']}（{quality}）"
+            look = "可再看" if task.get("allow_look") else "关闭再看"
+            lines.extend(
+                [
+                    f"有限视野（{look}）　本段决策 {stats['decisions']} 次，再看 {stats['looks']} 次，拦截 {stats['skipped_count']} 次。{landing}。",
+                    "",
+                ]
+            )
+            point = stats["first_intent_point"]
+            if point:
+                actual = f"（{first['x']:.1%}，{first['y']:.1%}）" if first else "无"
+                lines.extend(
+                    [
+                        f"首次点按意图（{point['x']:.1%}，{point['y']:.1%}）　实际落点{actual}。坐标从左上角起算。",
+                        "",
+                    ]
+                )
+            for rejected in task.get("rejections", []):
+                lines.extend(
+                    [
+                        f"- 第 {rejected['decision']} 次决策被拦截（{rejected['x']:.1%}，{rejected['y']:.1%}）　{safe(rejected['reason'])}",
+                        "",
+                    ]
+                )
         if task.get("patience"):
             lines.extend([patience_line(task["patience"]), ""])
         if task.get("prior_steps"):
@@ -457,18 +590,29 @@ def markdown(plan, tasks):
             )
         if task.get("player_policy") == "feedback-v1":
             counts = stats["feedback"]
+            unit = "次可核对输入" if limited(task) else "个相邻步骤"
             lines.extend(
                 [
-                    f"本人反馈 {counts['assessed']}/{counts['opportunities']} 个相邻步骤。符合预期 {counts['met']} 次，预期落空 {counts['unmet']} 次，结果不明 {counts['unknown']} 次，无法归因 {counts['opportunities'] - counts['assessed']} 次。",
+                    f"本人反馈 {counts['assessed']}/{counts['opportunities']} {unit}。符合预期 {counts['met']} 次，预期落空 {counts['unmet']} 次，结果不明 {counts['unknown']} 次，无法归因 {counts['opportunities'] - counts['assessed']} 次。",
                     "",
                 ]
             )
         if not r:
             lines.append("尚无完整个人报告，未纳入评分。")
             continue
+        if "feedback_checks" in r:
+            lines.extend(
+                [
+                    "### 模型复盘",
+                    "",
+                    "操作反馈的研究核对另见行动日记。「新出现」也可能是弹窗关闭后露出的旧内容。达成预期和因果由研究者标记。",
+                    "",
+                ]
+            )
         lines.extend([safe(r["summary"]), "", safe(r["coverage"]), ""])
         reviewed = r.get("reviewed", [])
         coverage = {row["event"]: row for row in r.get("evidence", [])}
+        checks = {row["event"]: row for row in r.get("feedback_checks", [])}
         if coverage and all(
             row["review_status"] == "legacy" for row in coverage.values()
         ):
@@ -483,7 +627,10 @@ def markdown(plan, tasks):
                 ]
             )
         if task["mode"] == "target":
-            lines.extend(["目标达成" if r["goal_met"] else "目标尚未证实达成", ""])
+            judgment = "目标达成" if r["goal_met"] else "目标尚未证实达成"
+            if "feedback_checks" in r:
+                judgment = "模型对本段的判断 · " + judgment
+            lines.extend([judgment, ""])
         for s in r["scores"]:
             lines.append(
                 f"- {s['name']}　{s['score']}/5　{safe(s['reason'])}（#{s['event']}）"
@@ -512,6 +659,17 @@ def markdown(plan, tasks):
             )
             if "input_sent" not in e:
                 method = "历史记录"
+            if limited(task):
+                status_note = {
+                    "ready": "可回放",
+                    "pending": "待补传",
+                    "missing": "缺图",
+                }.get(e.get("view_status"), "状态未知")
+                method += " · 玩家视图" + status_note
+                if e["kind"] == "look":
+                    method += f" · 再看 {e['played']:.2f} 秒"
+                if e.get("outside_clear"):
+                    method += " · 落点未看清"
             lines.extend(
                 [
                     f"**#{i}　{safe(e['label'])}**　{safe(e['emotion'])} · {method}",
@@ -550,14 +708,21 @@ def markdown(plan, tasks):
                 if e.get("memory_revises"):
                     note += f" · 修订 #{e['memory_revises']}"
                 lines.append(f"- {note}　{safe(e['memory'])}")
+            if check := checks.get(i):
+                detail = check.get("reason") or ("延迟出现" if check["delayed"] else "")
+                lines.append(
+                    f"- 研究核对 · #{check['observed']}　{status_text[check['status']]} "
+                    f"{detail}　界面反应 · {reaction[check['reaction']]}　"
+                    f"达成预期 · {goal[check['achievement']]}　由本次操作造成 · {cause[check['causation']]}"
+                )
             state = e.get("assessment") or assessment(task, i - 1)
             if state == "assessed":
-                following = task["events"][i]
+                following = feedback_event(task, i - 1)
                 fb = following["feedback"]
                 lines.append(
-                    f"- 下一步本人判断（#{i + 1}）　{results[fb['result']]} · {progress[fb['progress']]}　{safe(fb['evidence'])}　→ {safe(following['label'])}"
+                    f"- {'后续' if limited(task) else '下一步'}本人判断（#{following['seq']}）　{results[fb['result']]} · {progress[fb['progress']]}　{safe(fb['evidence'])}　→ {safe(following['label'])}"
                 )
-            elif state != "legacy":
+            elif state not in ("legacy", "not_applicable"):
                 lines.append(
                     "- 本人判断　"
                     + {

@@ -10,6 +10,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageStat
 from playwright.async_api import Error, async_playwright
 
 from .gateway import Unavailable
+from .vision import CAPABILITIES
 
 PAYMENT_PATH = re.compile(
     r"/(?:payment|checkout|charge|pay|recharge)(?:/|$)", re.IGNORECASE
@@ -61,12 +62,16 @@ def change(a, b, region=None):
 
 
 class Browser:
-    capabilities = frozenset({"web"})
+    capabilities = CAPABILITIES
 
     def __init__(self, db, t):
         self.db, self.t = db, t
         self.build = t["build"]
         self.w, self.h = self.build["width"], self.build["height"]
+        self.scene = 0
+        self.layout = 0
+        self.scroll_regions = []
+        self.redactions = []
         self.state = db.root / "sessions" / (t["id"] + ".json")
         self.state.parent.mkdir(exist_ok=True)
         self.stack = AsyncExitStack()
@@ -148,7 +153,8 @@ class Browser:
     async def frame(self, observe=True):
         if origin(self.page.url) != origin(self.build["url"]):
             raise Unavailable("policy", "游戏已跳转到外部页面")
-        # Only privacy filtering uses the UI tree. Nothing from it goes to the player.
+        # DOM data stays local for privacy and input safety. No labels or
+        # element coordinates are passed to the player or to region selection.
         text_boxes = await self.page.evaluate(r"""() => {
             const boxes=[];
             for (const el of document.querySelectorAll('input,textarea,pre,code,span,div,p,b,li,strong')) {
@@ -166,23 +172,104 @@ class Browser:
         # A transparent blocker can intercept a click without changing the bitmap.
         if observe:
             if getattr(self, "surface", None):
+                try:
+                    scrolls, continuous = await self.surface.evaluate(
+                        "test=>[test('layout'),test()]"
+                    )
+                except Error:  # the page (and its JS context) was replaced
+                    scrolls, continuous = None, False
+                # None marks a global discontinuity. Rectangles describe only
+                # inner panels that moved since the previous observed frame.
+                self.scroll_regions = scrolls or []
+                if scrolls is None or scrolls:
+                    self.layout += 1
+                if not continuous:
+                    self.scene += 1
                 await self.surface.dispose()
             self.surface = await self.page.evaluate_handle("""() => {
-                const overlays = (x,y) => document.elementsFromPoint(x,y)
-                    .filter(e=>['fixed','sticky'].includes(getComputedStyle(e).position) ||
-                        e.matches('dialog,[aria-modal=true],[popover]'));
-                const initial=new Set([...document.querySelectorAll('*')].filter(e=>
-                    ['fixed','sticky'].includes(getComputedStyle(e).position) ||
-                    e.matches('dialog,[aria-modal=true],[popover]')));
-                const url=location.href;
-                return ([x,y])=>document.hasFocus() && location.href===url &&
-                    overlays(x,y).every(e=>initial.has(e));
+                const dialog = e=>e.matches('dialog,[role=dialog],[role=alertdialog],[aria-modal=true],[popover]');
+                const overlay = e=>['fixed','sticky'].includes(getComputedStyle(e).position)
+                    || dialog(e);
+                const visible = ()=>[...document.querySelectorAll('*')].filter(e=>
+                    overlay(e) && e.getClientRects().length && getComputedStyle(e).visibility==='visible');
+                const initial = new Set(visible());
+                // Every overlay still guards input at its actual hit point. A badge
+                // blinking elsewhere must not reset focus or replenish looks.
+                const sceneLayer = e=>{
+                    if (dialog(e)) return true;
+                    if (getComputedStyle(e).pointerEvents === 'none') return false;
+                    const r = e.getBoundingClientRect();
+                    const w = Math.max(0, Math.min(innerWidth,r.right)-Math.max(0,r.left));
+                    const h = Math.max(0, Math.min(innerHeight,r.bottom)-Math.max(0,r.top));
+                    // A quarter of the viewport is an experimental size heuristic.
+                    return w*h >= innerWidth*innerHeight/4;
+                };
+                const layers = new Set([...initial].filter(sceneLayer));
+                const anchor = ()=>[location.href,scrollX,scrollY,innerWidth,innerHeight];
+                const start = anchor();
+                let pageMoved = false;
+                const scrollers = new Map();
+                const onScroll = ({target})=>{
+                    if (!(target instanceof Element) || target===document.scrollingElement) {
+                        pageMoved = true;
+                        return;
+                    }
+                    // Remember the container even if it scrolls back or another
+                    // panel scrolls later. Keep element identities in the browser.
+                    const r = target.getBoundingClientRect();
+                    const box = [Math.max(0,r.left), Math.max(0,r.top),
+                        Math.min(innerWidth,r.right), Math.min(innerHeight,r.bottom)];
+                    if (box[0]>=box[2] || box[1]>=box[3]) return;
+                    const prior = scrollers.get(target);
+                    scrollers.set(target, prior ? [
+                        Math.min(prior[0],box[0]), Math.min(prior[1],box[1]),
+                        Math.max(prior[2],box[2]), Math.max(prior[3],box[3])
+                    ] : box);
+                };
+                document.addEventListener('scroll', onScroll, true);
+                return point=>{
+                    const aligned = anchor().every((value,i)=>value===start[i]);
+                    if (point==='layout') {
+                        document.removeEventListener('scroll', onScroll, true);
+                        return aligned && !pageMoved ? [...scrollers.values()] : null;
+                    }
+                    if (!aligned) return false;
+                    if (point) {
+                        const target = document.elementFromPoint(...point);
+                        if (pageMoved || !target || !document.hasFocus()) return false;
+                        // A log elsewhere may advance while the model thinks.
+                        // An identical button in a scrolled list may now be a different row.
+                        const [x,y] = point;
+                        for (const [panel,[left,top,right,bottom]] of scrollers) {
+                            if (panel.contains(target)) return false;
+                            // A redraw may replace or move the original container.
+                            // Only protect its former hit area in that case.
+                            if (left<=x && x<right && top<=y && y<bottom) {
+                                const r = panel.getBoundingClientRect();
+                                if (!panel.isConnected || x<r.left || x>=r.right ||
+                                    y<r.top || y>=r.bottom) return false;
+                            }
+                        }
+                        return document.elementsFromPoint(...point).every(hit=>{
+                            // A click-through wrapper can still have interactive
+                            // children. It won't itself appear in elementsFromPoint.
+                            for (let e=hit; e; e=e.parentElement) {
+                                if (overlay(e) && !initial.has(e)) return false;
+                            }
+                            return true;
+                        });
+                    }
+                    const current = visible().filter(sceneLayer);
+                    return layers.size===current.length && current.every(e=>layers.has(e));
+                };
             }""")
         image = await self.page.screenshot(type="png", timeout=7000, caret="hide")
         boxes = text_boxes + [
-            [l * self.w, u * self.h, r * self.w, b * self.h]
-            for l, u, r, b in self.build["masks"]
+            [left * self.w, top * self.h, right * self.w, bottom * self.h]
+            for left, top, right, bottom in self.build["masks"]
         ]
+        if observe:
+            self.redactions = boxes
         if not boxes:
             return image
         with Image.open(io.BytesIO(image)) as im:
@@ -196,34 +283,51 @@ class Browser:
     async def fresh(self, old, action):
         new = await self.frame(observe=False)
         # A wait sends no input. A transition is precisely what we want to observe.
-        if action.kind == "wait":
+        if action.kind in ("wait", "look"):
             return True
         if action.kind in ("click", "drag", "nickname", "scroll"):
             try:
+                points = [self.coords(action.x, action.y)]
+                if action.kind == "drag":
+                    points.append(self.coords(action.end_x, action.end_y))
                 if not await self.surface.evaluate(
-                    "(test,point)=>test(point)", self.coords(action.x, action.y)
+                    "(test,points)=>points.every(test)", points
                 ):
                     return False
             except Error:
                 return False
-        return change(old, new) < 0.105 and (
-            action.kind not in ("click", "nickname", "drag")
-            or change(old, new, (action.x, action.y)) < 0.125
+        if change(old, new) >= 0.105:
+            return False
+        if (
+            action.kind in ("click", "nickname", "drag")
+            and change(old, new, (action.x, action.y)) >= 0.125
+        ):
+            return False
+        return (
+            action.kind != "drag"
+            or change(old, new, (action.end_x, action.end_y)) < 0.125
         )
 
     def coords(self, x, y):
         return min(round(self.w * x), self.w - 1), min(round(self.h * y), self.h - 1)
 
     async def check(self, a):
-        if a.kind in {"stop", "wait", "abandon", "complete"}:
+        if a.kind in {"stop", "wait", "abandon", "complete", "look"}:
             return
         if protected_text(a.label):
             raise Unavailable("policy", "涉及支付或账号安全")
-        if a.kind == "scroll":
-            return
         for x, y in [(a.x, a.y)] + ([(a.end_x, a.end_y)] if a.kind == "drag" else []):
-            if any(l <= x <= r and u <= y <= b for l, u, r, b in self.build["masks"]):
+            px, py = self.coords(x, y)
+            if any(
+                left <= x <= right and top <= y <= bottom
+                for left, top, right, bottom in self.build["masks"]
+            ) or any(
+                int(left) <= px <= int(right) and int(top) <= py <= int(bottom)
+                for left, top, right, bottom in self.redactions
+            ):
                 raise Unavailable("policy", "不能在遮罩区域操作")
+            if a.kind == "scroll":
+                return
             el = await self.page.evaluate(
                 """([x,y])=>{
                 const e=document.elementFromPoint(x,y);

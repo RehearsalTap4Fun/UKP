@@ -387,7 +387,7 @@ def test_protected_controls_stay_off_limits_with_innocent_labels(tmp_path):
         asyncio.run(case(url))
 
 
-def test_skipped_actions_lead_to_new_decisions_without_sending_or_using_steps(tmp_path):
+def test_skipped_actions_use_decisions_without_sending_or_storing_memory(tmp_path):
     class Exploring(Fake):
         async def decide(self, task, image):
             context = player_context(task)
@@ -405,7 +405,7 @@ def test_skipped_actions_lead_to_new_decisions_without_sending_or_using_steps(tm
             return action(label="购买材料", x=0.8)
 
     async def case(url):
-        db, plan = start(tmp_path, url, steps=1)
+        db, plan = start(tmp_path, url, steps=3)
         t = db.tasks(plan["id"])[0]
         t["build"]["masks"] = [[0.1, 0.1, 0.3, 0.3]]
         with db.tx():
@@ -414,10 +414,45 @@ def test_skipped_actions_lead_to_new_decisions_without_sending_or_using_steps(tm
         saved = db.get(t["id"])
         assert saved["state"] == "done", saved["message"]
         assert [e["label"] for e in saved["events"]] == ["购买材料"]
+        assert saved["skipped_count"] == 2
+        assert saved["finish"] == "达到步数上限"
         assert not saved.get("skipped") and not saved["pending"]
         assert "不应保存" not in str(saved)
         async with Browser(db, saved) as tab:
             assert await tab.page.locator("button").inner_text() == "Done 1"
+
+    with page_server() as url:
+        asyncio.run(case(url))
+
+
+@pytest.mark.parametrize("steps, expected", [(3, "done"), (None, "paused")])
+def test_three_blocked_decisions_never_request_a_fourth(tmp_path, steps, expected):
+    class Blocked(Fake):
+        calls = 0
+
+        async def decide(self, task, image):
+            self.calls += 1
+            if self.calls > 3:
+                return action(kind="stop")
+            return action(kind="drag", label="确认充值", memory="未发生")
+
+    async def case(url):
+        db, plan = start(tmp_path, url, steps=steps, unlimited_time=True)
+        model = Blocked()
+        await Worker(db, model).tick()
+        t = db.tasks(plan["id"])[0]
+        assert model.calls == 3
+        assert t["state"] == expected and t["skipped_count"] == 3
+        assert t["seconds"] == 9 and not t["events"] and not t["memory"]
+        assert not t["lease"] and not t["pending"]
+        if steps is None:
+            db.wake(1e12)
+            assert db.get(t["id"])["state"] == "paused"
+            db.control(t["id"], "resume")
+            assert db.get(t["id"])["skipped_count"] == 3
+            assert not db.get(t["id"]).get("skipped")
+        else:
+            assert t["finish"] == "达到步数上限"
 
     with page_server() as url:
         asyncio.run(case(url))
@@ -527,7 +562,7 @@ def test_resume_verifies_original_role_before_comparing_scenes(tmp_path, same_ro
         }</script>"""
 
     async def case(url):
-        db, plan = start(tmp_path, url, steps=2)
+        db, plan = start(tmp_path, url, steps=3)
         await Worker(db, FirstSession()).tick()
         old = db.tasks(plan["id"])[0]
         assert old["state"] == "waiting" and len(old["events"]) == 1

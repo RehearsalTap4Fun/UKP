@@ -1,7 +1,6 @@
 """Loopback UI API. Remote workers are not exposed in the single-host build."""
 
 import asyncio
-import re
 import secrets
 import socket
 from contextlib import asynccontextmanager, suppress
@@ -15,7 +14,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .analysis import assessment, comparison, markdown, segment_stats, validate_report
+from .analysis import (
+    assessment,
+    carries_feedback,
+    comparison,
+    markdown,
+    segment_stats,
+    validate_report,
+)
+from .feedback_review import Verdict, feedback_checks, save_verdict
 from .gateway import Subscription, Unavailable
 from .grouping import Groupings
 from .hub import Hub, relay_request
@@ -35,12 +42,25 @@ from .schema import (
     Record,
 )
 from .store import Conflict, Store, allowed, prevents_restart
+from .vision import (
+    FRAME,
+    PERSONAL,
+    PERSONAL_FEEDBACK,
+    available,
+    limited,
+    personal_feedback,
+    view_files,
+    views,
+)
 from .worker import Worker
 
 TASK_FIELDS = {
     "id",
     "plan",
     "player_policy",
+    "feedback_source",
+    "vision_policy",
+    "allow_look",
     "project",
     "build",
     "player",
@@ -102,6 +122,9 @@ EVENT_FIELDS = set(Action.model_fields) | {
     "memory_revises",
     "recalled",
     "segment_start",
+    "decision",
+    "response_to",
+    "outside_clear",
 }
 
 
@@ -109,9 +132,31 @@ def _pick(row, fields):
     return {k: row[k] for k in fields if k in row}
 
 
-def public_events(task):
+def view_info(task, record, root):
+    if not limited(task):
+        return {"view_status": "disabled"}
+    view = record.get("vision")
+    status = (
+        "pending"
+        if task.get("runner") and task["state"] not in {"done", "cancelled", "failed"}
+        else "missing"
+    )
+    if not view:
+        return {"view_status": status}
+    if view["file"] in task.get("missing_views", []):
+        status = "missing"
+    if root is not None and available(root / "frames" / task["id"], record):
+        status = "ready"
+    return {
+        "view_status": status,
+        "vision": _pick(view, ("file", "before", "size", "regions", "attempt")),
+    }
+
+
+def public_events(task, root=None):
     for index, event in enumerate(task["events"]):
         row = _pick(event, EVENT_FIELDS)
+        row.update(view_info(task, event, root))
         row["assessment"] = assessment(task, index)
         if event.get("timing_ms"):
             row["timing_ms"] = _pick(
@@ -126,11 +171,7 @@ def public_events(task):
                     "simulated",
                 ),
             )
-        if (
-            event.get("feedback")
-            and index
-            and assessment(task, index - 1) == "assessed"
-        ):
+        if carries_feedback(task, event):
             row["feedback"] = _pick(
                 event["feedback"],
                 ("event", "event_id", "result", "progress", "evidence"),
@@ -164,9 +205,7 @@ class Description(Record):
     description: str = Field(min_length=2, max_length=400)
 
 
-def create_app(
-    root, run=True, *, restart_token=None, on_restart=None, lan_port=18738
-):
+def create_app(root, run=True, *, restart_token=None, on_restart=None, lan_port=18738):
     db = Store(root)
     provider = Subscription(db)
     groupings = Groupings(db, provider)
@@ -260,9 +299,48 @@ def create_app(
     def public(t):
         row = _pick(t, TASK_FIELDS)
         row["player_policy"] = t.get("player_policy", "classic")
+        row["vision_policy"] = t.get("vision_policy", "full")
+        row["allow_look"] = t.get("allow_look", False)
         row["segment"] = segment_stats(t)
         row["patience"] = ledger(t)
-        row["events"] = list(public_events(t))
+        row["events"] = list(public_events(t, db.root))
+        row["rejections"] = [
+            {
+                **_pick(
+                    r,
+                    (
+                        "kind",
+                        "decision",
+                        "attempt",
+                        "x",
+                        "y",
+                        "end_x",
+                        "end_y",
+                        "reason",
+                        "input_sent",
+                    ),
+                ),
+                **view_info(t, r, db.root),
+            }
+            for r in t.get("rejections", [])
+        ]
+        last = t.get("decision_view")
+        unused = list(t.get("unused_views", []))
+        if last and t["state"] != "running":
+            unused.append(last)
+        row["unused_views"] = [view_info(t, {"vision": v}, db.root) for v in unused]
+        if not last and (row["events"] or row["rejections"]):
+            latest = max(
+                (group[-1] for group in (row["events"], row["rejections"]) if group),
+                key=lambda r: r.get("decision", 0),
+            )
+            row["view_status"] = latest["view_status"]
+        else:
+            row["view_status"] = (
+                view_info(t, {"vision": last}, db.root)["view_status"]
+                if last or not limited(t) or t.get("runner")
+                else "waiting"
+            )
         row["memory"] = [
             _pick(
                 m,
@@ -325,6 +403,9 @@ def create_app(
             membership=membership.status() if here else None,
             supports_unlimited_time=True,
             supports_player_policy=True,
+            supports_vision_policy=True,
+            personal_feedback_capability=PERSONAL_FEEDBACK,
+            limited_vision_enabled=db.settings()["limited_vision_enabled"],
             max_parallel=db.parallel_limit(),
             parallel_ceiling=MAX_PLAYERS,
             provider=db.settings()["provider"],
@@ -473,19 +554,46 @@ def create_app(
                     img, media_type="image/png", headers={"X-Observed-At": str(ts)}
                 )
             name = t.get("preview") or ""
-        if not re.fullmatch(r"\d{4,}-(before|after)\.png", name):
+        if not FRAME.fullmatch(name):
+            raise HTTPException(404)
+        if name.count("-") > 1 and (not limited(t) or name not in view_files(t)):
             raise HTTPException(404)
         path = db.root / "frames" / key / name
-        if not path.is_file():
+        if PERSONAL.fullmatch(name):
+            view = next((v for v in views(t) if v["file"] == name), None)
+            if not available(path.parent, {"vision": view}):
+                raise HTTPException(404)
+        if not path.is_file() or path.is_symlink():
             raise HTTPException(404)
         return FileResponse(path, media_type="image/png")
+
+    def reported_task(key, task_id):
+        task = db.find("task", task_id)
+        if not task or task["plan"] != key or not task.get("report"):
+            raise HTTPException(404)
+        return task
+
+    @api.get("/v1/reports/{key}/feedback/{task_id}")
+    def feedback_review(key: Identity, task_id: Identity):
+        return feedback_checks(db, reported_task(key, task_id))
+
+    @api.post("/v1/reports/{key}/feedback/{task_id}")
+    def mark_feedback(key: Identity, task_id: Identity, verdict: Verdict):
+        return save_verdict(db, reported_task(key, task_id), verdict)
 
     @api.get("/v1/reports/{key}")
     async def get_report(key: Identity):
         plan = db.find("plan", key)
         if not plan:
             raise HTTPException(404)
-        tasks = [public(t) for t in db.tasks(key)]
+        tasks = []
+        for task in db.tasks(key):
+            row = public(task)
+            if row["report"] and personal_feedback(task):
+                row["report"]["feedback_checks"] = await asyncio.to_thread(
+                    feedback_checks, db, task
+                )
+            tasks.append(row)
         return {
             **comparison(tasks),
             "plan": plan,

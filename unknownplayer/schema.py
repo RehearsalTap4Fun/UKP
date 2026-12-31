@@ -166,6 +166,7 @@ MAX_PLAYERS = 24
 
 class ExecutionSettings(Record):
     max_parallel: int = Field(5, strict=True, ge=1, le=MAX_PLAYERS)
+    limited_vision_enabled: bool = Field(True, strict=True)
     # Which signed-in CLI this computer uses. A task keeps the one it was published with.
     provider: Literal["codex", "claude"] = "codex"
     # Claude only, in the CLI's own API-price estimate. None means no limit.
@@ -192,6 +193,11 @@ class Plan(Record):
     player_policy: Literal["classic", "feedback-v1"] | None = Field(
         None, exclude_if=lambda value: value is None
     )
+    vision_policy: Literal["full", "limited-v1"] | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+    # An explicit False on a limited plan selects the research control without look.
+    allow_look: bool | None = Field(None, strict=True, exclude_if=lambda v: v is None)
     # Which paired device plays. "any" takes whichever is free, omission means this computer.
     device: Identity | None = Field(None, exclude_if=lambda value: value is None)
     steps: int | None = Field(None, ge=1, le=500)
@@ -202,6 +208,10 @@ class Plan(Record):
 
     @model_validator(mode="after")
     def check(self):
+        if self.allow_look and (
+            self.vision_policy == "full" or (not self.source and not self.vision_policy)
+        ):
+            raise ValueError("仅有限视野可以主动再看")
         if self.unlimited_time and self.minutes is not None:
             raise ValueError("时间不限时不能同时指定分钟数")
         if self.source and (
@@ -227,7 +237,15 @@ def can_end_early(task):
 
 class Action(Record):
     kind: Literal[
-        "click", "drag", "scroll", "nickname", "wait", "stop", "abandon", "complete"
+        "click",
+        "drag",
+        "scroll",
+        "nickname",
+        "wait",
+        "stop",
+        "abandon",
+        "complete",
+        "look",
     ]
     x: Point
     y: Point
@@ -256,6 +274,13 @@ class FeedbackDecision(Action):
     memory_status: Literal["hypothesis", "supported", "questioned", "goal"]
     memory_revises: int = Field(ge=0, strict=True)
     memory_used: int = Field(ge=0, strict=True)
+
+
+class VisualFeedbackDecision(FeedbackDecision):
+    """A location supporting the previous result, independent of the next action."""
+
+    evidence_x: Point
+    evidence_y: Point
 
 
 DIMENSIONS = [

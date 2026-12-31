@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from contextlib import suppress
+from hashlib import sha256
 
 from playwright.async_api import Error as BrowserError
 
@@ -13,9 +14,22 @@ from .patience import THINK_SECONDS
 from .player_state import apply_observation
 from .schema import Action, can_end_early, uid
 from .store import FINAL, Conflict
+from .vision import LOOK_SECONDS, MAX_LOOKS, Gaze, limited, personal_feedback
 from .web import Browser, change
 
 log = logging.getLogger(__name__)
+
+
+def frame_record(tab, data):
+    """Bind a redacted capture to its layout without recording page contents or URLs."""
+    record = {
+        "digest": sha256(data).hexdigest(),
+        "layout": getattr(tab, "layout", None),
+        "masks": list(getattr(tab, "redactions", ())),
+    }
+    if regions := getattr(tab, "scroll_regions", None):
+        record["scroll_regions"] = list(regions)
+    return record
 
 
 class Worker:
@@ -130,6 +144,10 @@ class Worker:
     async def execute(self, t):
         folder = self.db.root / "frames" / t["id"]
         folder.mkdir(parents=True, exist_ok=True)
+        if t["pending"] and t["pending"].get("observation_only"):
+            # A missing observation receipt can never hide an in-flight click.
+            t["pending"] = None
+            self.db.save(t)
         if t["pending"]:
             raise Unavailable(
                 "ambiguous", "上次输入的回执缺失，为避免重放，需终止并另建任务"
@@ -169,10 +187,12 @@ class Worker:
             }.get(kind)
             if reason:
                 return reason
-        if t["max_steps"] is not None and seq >= t["max_steps"]:
-            return "达到步数上限"
         if t["minutes"] is not None and t["seconds"] >= t["minutes"] * 60:
             return "达到计划时长"
+        # Rejected decisions consume budget but never get an input or event number.
+        decisions = seq + t.get("skipped_count", 0)
+        if t["max_steps"] is not None and decisions >= t["max_steps"]:
+            return "达到步数上限"
         return None
 
     def skip_action(self, t, action, reason, started):
@@ -185,6 +205,23 @@ class Worker:
             "reason": reason,
             "count": t.get("skipped", {}).get("count", 0) + 1,
         }
+        rejected = dict(
+            kind=action.kind,
+            x=action.x,
+            y=action.y,
+            reason=reason,
+            attempt=t["attempt"],
+            input_sent=False,
+            decision=len(t["events"])
+            - t.get("prior_steps", 0)
+            + t.get("skipped_count", 0)
+            + 1,
+        )
+        if action.kind == "drag":
+            rejected.update(end_x=action.end_x, end_y=action.end_y)
+        if t.get("decision_view"):
+            rejected["vision"] = t.pop("decision_view")
+        t.setdefault("rejections", []).append(rejected)
         elapsed = time.monotonic() - started
         t.update(
             skipped_ms=t.get("skipped_ms", 0) + round(elapsed * 1000),
@@ -197,9 +234,22 @@ class Worker:
         finish = self.finish_reason(t, action.kind, len(t["events"]))
         if finish:
             t.update(phase="analysis", finish=finish, message="正在生成个人报告")
+        elif (
+            t["minutes"] is None
+            and t["max_steps"] is None
+            and t["skipped"]["count"] >= 3
+        ):
+            t.update(
+                state="paused",
+                cause="consecutive_skips",
+                message="连续 3 次决策被拦截，已暂停。请检查现场后再恢复。",
+            )
         self.db.save(t)
 
     async def play(self, t, tab, folder):
+        gaze = Gaze(t["vision_seed"], t["player"]["reading"]) if limited(t) else None
+        input_png = None
+        scene_start = len(t["events"]) + 1
         # A resumed browser must be able to restore a compatible state.
         if t["events"]:
             old = folder / t["events"][-1]["after"]
@@ -220,11 +270,51 @@ class Worker:
                 )
         while not t["finish"]:
             self.require(t)
+            exhausted = self.finish_reason(t, None, len(t["events"]))
+            if exhausted:
+                t.update(phase="analysis", finish=exhausted, message="正在生成个人报告")
+                self.db.save(t)
+                break
             seq = len(t["events"]) + 1
             started = time.monotonic()
             first = await tab.frame()
-            before = folder / f"{seq:04d}-before.png"
+            if personal_feedback(t):
+                before_record = frame_record(tab, first)
+            key = uid()
+            before = folder / (
+                f"{seq:04d}-before-{key}.png" if gaze else f"{seq:04d}-before.png"
+            )
             before.write_bytes(first)
+            decision_image = before
+            view = None
+            if gaze:
+                if t.get("decision_view"):
+                    t.setdefault("unused_views", []).append(t.pop("decision_view"))
+                try:
+                    view = gaze.observe(
+                        first,
+                        getattr(tab, "redactions", ()),
+                        getattr(tab, "scene", None),
+                    )
+                    decision_image = folder / f"{seq:04d}-view-{key}.png"
+                    decision_image.write_bytes(view.png)
+                except (OSError, ValueError, TypeError) as exc:
+                    raise Unavailable(
+                        "vision", "生成个人视图失败，未发送完整画面"
+                    ) from exc
+                if not view.continuous:
+                    scene_start = seq
+                t["decision_view"] = dict(
+                    file=decision_image.name,
+                    before=before.name,
+                    id=key,
+                    attempt=t["attempt"],
+                    digest=sha256(view.png).hexdigest(),
+                    size=view.size,
+                    regions=view.regions,
+                    scene_start=scene_start,
+                    can_look=t["allow_look"] and view.looks < MAX_LOOKS,
+                )
             t.update(preview=before.name, observed=time.time())
             if not t.get("skipped"):
                 t["message"] = "正在观察画面"
@@ -233,7 +323,7 @@ class Worker:
             stream = asyncio.create_task(self.live_view(tab, t["id"]))
             deciding = time.monotonic()
             try:
-                a = await self.model.decide(t, before)
+                a = await self.model.decide(t, decision_image)
             finally:
                 stream.cancel()
                 with suppress(asyncio.CancelledError):
@@ -268,6 +358,17 @@ class Worker:
             try:
                 if a.kind == "nickname" and (t.get("parent") or t.get("verified_at")):
                     raise Unavailable("policy", "沿用原存档，不能新建角色")
+                if a.kind == "look" and not (view and t["decision_view"]["can_look"]):
+                    raise Unavailable("policy", "当前不可再看")
+                if (
+                    view
+                    and a.kind in ("nickname", "drag")
+                    and (
+                        not view.contains(a.x, a.y)
+                        or (a.kind == "drag" and not view.contains(a.end_x, a.end_y))
+                    )
+                ):
+                    raise Unavailable("policy", "精细操作落点在清晰区外")
                 await tab.check(a)
             except Unavailable as exc:
                 # Only a rejected input is safe to skip. Session and policy failures
@@ -275,18 +376,25 @@ class Worker:
                 if exc.cause != "policy":
                     raise
                 self.skip_action(t, a, str(exc), started)
+                if t["state"] == "paused":
+                    return
                 continue
             self.require(t)
             elapsed = time.monotonic() - started
+            looking = a.kind == "look"
+            cost = LOOK_SECONDS if looking else THINK_SECONDS
             # Once a person's thinking would use up the session, send no further input.
             # A request to stop is a non-input and can still be recorded as such.
             if (
                 t["minutes"] is not None
-                and t["seconds"] + THINK_SECONDS >= t["minutes"] * 60
+                and (
+                    round(t["seconds"] + cost, 2) > t["minutes"] * 60
+                    or (not looking and t["seconds"] + cost >= t["minutes"] * 60)
+                )
                 and requested not in ("stop", "abandon", "complete")
             ):
                 t.update(
-                    seconds=round(t["seconds"] + THINK_SECONDS, 2),
+                    seconds=round(t["seconds"] + cost, 2),
                     wall=round(t.get("wall", t["seconds"]) + elapsed, 2),
                     cutoff_ms=round(elapsed * 1000),
                     phase="analysis",
@@ -295,18 +403,22 @@ class Worker:
                 )
                 self.db.save(t)
                 break
-            key = uid()
             t.update(
-                pending={"id": key, "label": a.label, "time": time.time()},
+                pending={
+                    "id": key,
+                    "label": a.label,
+                    "time": time.time(),
+                    "observation_only": looking,
+                },
                 message=a.label,
             )
             self.db.save(t)
             executing = time.monotonic()
-            settle = await tab.send(a)
-            sent = time.monotonic()
+            settle = 0 if looking else await tab.send(a)
+            sent = executing if looking else time.monotonic()
             last = await tab.frame()
             # The model's own thinking time isn't play: a person's is counted instead.
-            played = round(THINK_SECONDS + time.monotonic() - executing, 2)
+            played = cost if looking else round(cost + time.monotonic() - executing, 2)
             after = folder / f"{seq:04d}-after.png"
             after.write_bytes(last)
             await tab.checkpoint()
@@ -332,6 +444,7 @@ class Worker:
                     simulated=None,
                 ),
                 seq=seq,
+                decision=seq - t.get("prior_steps", 0) + t.get("skipped_count", 0),
                 id=key,
                 device=t["device"],
                 project=t["project"],
@@ -348,7 +461,24 @@ class Worker:
             )
             if a.exit_intent or a.kind == "abandon":
                 t["first_intent"] = t["first_intent"] or seq
-            apply_observation(t, a, event)
+            if view:
+                event["vision"] = t.pop("decision_view")
+                if a.kind == "click":
+                    event["outside_clear"] = not view.contains(a.x, a.y)
+            if personal_feedback(t):
+                event["frame_record"] = {
+                    "before": before_record,
+                    "after": frame_record(tab, last),
+                }
+                apply_observation(t, a, event)
+            else:
+                apply_observation(
+                    t,
+                    a,
+                    event,
+                    prior_png=input_png,
+                    current_png=view.png if view else None,
+                )
             t.pop("skipped", None)
             t["events"].append(event)
             t.update(pending=None, preview=after.name, observed=time.time(), stale=0)
@@ -356,4 +486,9 @@ class Worker:
             if finish:
                 t.update(phase="analysis", finish=finish, message="正在生成个人报告")
             self.db.receipt(t, key)
+            if gaze:
+                if event["input_sent"] and not personal_feedback(t):
+                    # Only older, calibrated plans keep a personal-image baseline.
+                    input_png = view.png
+                gaze.commit(view, event)
             self.require(t)

@@ -1,4 +1,11 @@
-import { Task, EventRow, EvidenceRow, duration, policyName } from "./types";
+import {
+  Task,
+  EventRow,
+  EvidenceRow,
+  duration,
+  policyName,
+  visionName,
+} from "./types";
 
 const resultNames = { met: "符合预期", unmet: "预期落空", unknown: "结果不明" };
 const progressNames = {
@@ -16,6 +23,8 @@ const memoryNames = {
 const intent = (seq?: number | null) => (seq ? "第 " + seq + " 步" : "未记录");
 const cost = (ms?: number | null) =>
   ms == null ? "未记录" : (ms / 1000).toFixed(2) + " 秒";
+const coordinate = ({ x, y }: { x: number; y: number }) =>
+  `（${(x * 100).toFixed(1)}%，${(y * 100).toFixed(1)}%）`;
 
 export function evidenceText(row?: EvidenceRow) {
   if (!row) return "";
@@ -42,10 +51,23 @@ export function PlayerFeedback({
   task: Task;
   event: EventRow;
 }) {
-  if (!event.assessment || event.assessment === "legacy") return null;
-  const next = task.events[event.seq];
+  if (
+    !event.assessment ||
+    event.assessment === "legacy" ||
+    event.assessment === "not_applicable"
+  )
+    return null;
+  const next =
+    task.vision_policy === "limited-v1"
+      ? task.events.find((row) => row.feedback?.event_id === event.id)
+      : task.events[event.seq];
   const fb = next?.feedback;
-  if (event.assessment !== "assessed" || !fb || fb.event_id !== event.id) {
+  if (
+    event.assessment !== "assessed" ||
+    !next ||
+    !fb ||
+    fb.event_id !== event.id
+  ) {
     return (
       <span className="feedback-note">
         {event.assessment === "unassessed_terminal"
@@ -67,7 +89,7 @@ export function PlayerFeedback({
         </>
       )}
       <br />
-      下一步　{next.label} · {next.emotion}
+      判断时　{next.label} · {next.emotion}
     </span>
   );
 }
@@ -116,13 +138,15 @@ export function SegmentDetails({
     <article className="card pad segment-info">
       <header>
         <h2>本段记录与证据</h2>
-        <small>{policyName(task.player_policy)}</small>
+        <small>
+          {policyName(task.player_policy)} · {visionName(task)}
+        </small>
       </header>
       <div className="segment-figures">
         <div>
-          <small>本段步数</small>
+          <small>本段决策</small>
           <b>
-            {stats.steps} 步 · 输入 {stats.inputs} 次
+            {stats.decisions ?? stats.steps} 次 · 输入 {stats.inputs} 次
           </b>
         </div>
         <div>
@@ -138,6 +162,23 @@ export function SegmentDetails({
           <b>{stats.forced} 次</b>
         </div>
       </div>
+      {task.vision_policy === "limited-v1" && (
+        <p>
+          再看 {stats.looks ?? 0} 次 · 拦截 {stats.skipped_count} 次 ·
+          {stats.first_click
+            ? ` 首次点击 #${stats.first_click.seq}（${stats.first_click.outside_clear ? "落点未看清" : "清晰区内"}）`
+            : " 无实际点击"}
+          。清晰范围只表示可见机会，无法证明实际阅读。
+          {stats.first_intent_point && (
+            <>
+              <br />
+              首次点按意图{coordinate(stats.first_intent_point)} · 实际落点
+              {stats.first_click ? coordinate(stats.first_click) : "无"}
+              ，从左上角起算。
+            </>
+          )}
+        </p>
+      )}
       {task.prior_steps ? (
         <p>
           原档续玩 · 继承 {task.prior_steps} 步，间隔 {cost(stats.interval_ms)}
@@ -147,7 +188,9 @@ export function SegmentDetails({
       ) : null}
       {task.player_policy === "feedback-v1" && (
         <p>
-          本人反馈 {assessed}/{opportunities} 个相邻步骤 ·{" "}
+          本人反馈 {assessed}/{opportunities}{" "}
+          {task.vision_policy === "limited-v1" ? "次可核对输入" : "个相邻步骤"}{" "}
+          ·{" "}
           {Object.entries(resultNames)
             .map(
               ([key, label]) =>
@@ -187,7 +230,7 @@ export function SegmentDetails({
           {cost(ms.settle)}） · 回读 {cost(ms.readback)}
         </p>
         <p>
-          保护跳过 {stats.skipped_count} 次（{cost(stats.skipped_ms)}） ·
+          决策拦截 {stats.skipped_count} 次（{cost(stats.skipped_ms)}） ·
           超时截断 {cost(stats.cutoff_ms)} · 过期丢弃 {stats.stale_count} 次（
           {cost(stats.stale_ms)}，未计入预算）。模拟反应时间未校准。
         </p>
